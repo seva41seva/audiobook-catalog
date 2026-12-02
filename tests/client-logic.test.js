@@ -692,3 +692,70 @@ test("folder with only subfolders: hero cover block has no «Слушать»/«
   assert.equal(T.dom.bookListenBtn.classList.contains("hidden"), false, "«Слушать» должна быть видна для папки с аудиофайлами");
   assert.equal(T.dom.bookMarkDoneBtn.classList.contains("hidden"), false, "«Отметить прослушанной» должна быть видна для папки с аудиофайлами");
 });
+test("hero buttons stay hidden for non-book folders across ALL render stages (load, refresh, re-render)", () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../index.html"), "utf8");
+  const { T } = buildDomHarness(html, { apiBaseUrlOverride: "" });
+
+  const visible = (name) => !T.dom[name].classList.contains("hidden");
+
+  // 1. Ещё не загруженная запись: кнопок быть не должно (раньше «Загрузка…» была видна)
+  const notLoaded = T.createEmptyFolderRecord("/Незагружено", "Незагружено");
+  T.foldersByPath.set("/Незагружено", notLoaded);
+  T.renderBookDetailContent(notLoaded);
+  assert.equal(visible("bookListenBtn"), false, "не загруженная папка: «Слушать» скрыта");
+  assert.equal(visible("bookMarkDoneBtn"), false, "не загруженная папка: «Отметить прослушанной» скрыта");
+  assert.equal(visible("bookCancelPlayBtn"), false);
+
+  // 2. Смешанная папка (и свои аудиофайлы, и подпапки) — по определению не книга: кнопок нет ни на одном этапе
+  const subBook = T.createEmptyFolderRecord("/Микс/Книга", "Книга");
+  subBook.loaded = true;
+  subBook.audios = [{ name: "01.mp3", path: "/Микс/Книга/01.mp3", size: 1 }];
+  const mixed = T.createEmptyFolderRecord("/Микс", "Микс");
+  mixed.loaded = true;
+  mixed.audios = [{ name: "bonus.mp3", path: "/Микс/bonus.mp3", size: 1 }];
+  mixed.dirs = [{ name: "Книга", path: "/Микс/Книга" }];
+  T.foldersByPath.set("/Микс", mixed);
+  T.foldersByPath.set("/Микс/Книга", subBook);
+  T.renderBookDetailContent(mixed);
+  assert.equal(visible("bookListenBtn"), false, "смешанная папка: «Слушать» скрыта (не книга)");
+  assert.equal(visible("bookMarkDoneBtn"), false, "смешанная папка: «Отметить прослушанной» скрыта (не книга)");
+
+  // 3. Чистый раздел: повторные рендеры (синхронизация, история, refresh) не возвращают кнопки
+  const section = T.createEmptyFolderRecord("/Раздел", "Раздел");
+  section.loaded = true;
+  section.audios = [];
+  section.dirs = [{ name: "Книга", path: "/Раздел/Книга" }];
+  T.foldersByPath.set("/Раздел", section);
+  const innerBook = T.createEmptyFolderRecord("/Раздел/Книга", "Книга");
+  innerBook.loaded = true;
+  innerBook.audios = [{ name: "01.mp3", path: "/Раздел/Книга/01.mp3", size: 1 }];
+  T.foldersByPath.set("/Раздел/Книга", innerBook);
+  for (let i = 0; i < 5; i++){
+    T.renderBookDetailContent(section);
+    assert.equal(visible("bookListenBtn"), false, "раздел: «Слушать» скрыта на повторном рендере #" + i);
+    assert.equal(visible("bookMarkDoneBtn"), false, "раздел: «Отметить прослушанной» скрыта на повторном рендере #" + i);
+    assert.equal(visible("bookCancelPlayBtn"), false);
+  }
+
+  // 4. Фоновое пересоздание записи (пересканирование каталога шлёт свежую пустую запись с loaded=false):
+  //    кнопок нет, пока содержимое неизвестно; возвращаются, только когда запись реально стала книгой
+  const recreated = T.createEmptyFolderRecord("/Раздел", "Раздел"); // loaded=false, dirs=[], audios=[]
+  T.foldersByPath.set("/Раздел", recreated);
+  T.renderBookDetailContent(recreated);
+  assert.equal(visible("bookListenBtn"), false, "пересозданная запись: кнопки скрыты до загрузки");
+  recreated.loaded = true; // каталог пересканировал папку: по-прежнему только подпапки
+  recreated.dirs = [{ name: "Книга", path: "/Раздел/Книга" }];
+  T.renderBookDetailContent(recreated);
+  assert.equal(visible("bookListenBtn"), false, "после пересканирования: раздел — кнопки скрыты");
+
+  // 5. Обычная книга: кнопки видны на всех этапах повторных рендеров
+  const book = T.createEmptyFolderRecord("/Книга", "Книга");
+  book.loaded = true;
+  book.audios = [{ name: "01.mp3", path: "/Книга/01.mp3", size: 1 }];
+  T.foldersByPath.set("/Книга", book);
+  for (let i = 0; i < 3; i++){
+    T.renderBookDetailContent(book);
+    assert.equal(visible("bookListenBtn"), true, "книга: «Слушать» видна на повторном рендере #" + i);
+    assert.equal(visible("bookMarkDoneBtn"), true, "книга: «Отметить прослушанной» видна на повторном рендере #" + i);
+  }
+});
