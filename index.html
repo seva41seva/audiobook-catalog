@@ -970,7 +970,7 @@
       <div class="toolbar-top">
         <div class="search-box">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-          <input type="search" id="catalogSearch" placeholder="Поиск по названию или описанию…" autocomplete="off" spellcheck="false" aria-label="Поиск по каталогу">
+          <input type="search" id="catalogSearch" placeholder="Поиск по названию книги…" autocomplete="off" spellcheck="false" aria-label="Поиск по названию книги">
           <button type="button" class="search-clear hidden" id="catalogSearchClear" aria-label="Очистить поиск">✕</button>
         </div>
         <div class="view-toggle" role="group" aria-label="Вид каталога">
@@ -1395,6 +1395,8 @@
           <h3>📚 Как устроен каталог</h3>
           <ul>
             <li>Каталог загружает папки и подпапки из привязанной папки Яндекс Диска.</li>
+            <li><b>Книга</b> — это папка без подпапок, в которой лежат аудиофайлы (главы); рядом могут лежать txt-файл с описанием и картинка-обложка. Папка с подпапками — не книга, а раздел.</li>
+            <li>Поиск ведётся только по названию книги; заглавные и строчные буквы не различаются.</li>
             <li>Из каждой папки автоматически подтягивается картинка обложки и текстовый файл с описанием.</li>
             <li>Клик по папке или подпапке открывает страницу книги; кнопка <b>«Слушать»</b> переносит в плеер.</li>
             <li>Прогресс прослушивания отмечается прямо на карточках в каталоге и на полке «Продолжить».</li>
@@ -2172,6 +2174,19 @@
     const norm = normalizeDiskPath(p);
     if (norm === "/") return CATALOG_CONFIG.title || "Каталог";
     return norm.split("/").filter(Boolean).pop() || "Папка";
+  }
+
+  // ---------- «книга» и нормализация текста для поиска ----------
+  // Заглавные буквы приравниваются к строчным. Правило применяется как к тексту запроса, так и к искомым строкам.
+  function normalizeSearchText(s){
+    return String(s == null ? "" : s).normalize("NFC").toLowerCase();
+  }
+  // Книга — папка, в которой содержатся аудиофайлы (главы). Папка, содержащая другие папки, — не книга.
+  // Описание (txt-файл) и обложка (картинка) подхватываются, если есть, но их отсутствие статуса книги не отменяет.
+  function isBookFolder(rec){
+    if (!rec) return false;
+    if ((rec.dirs || []).length > 0) return false;
+    return (rec.audios || []).length > 0;
   }
 
   // ---------- ключи треков в папке ----------
@@ -3052,7 +3067,7 @@
     const booksWithProgress = [];
     foldersByPath.forEach(rec => {
       if (!rec.loaded) return;
-      if (!rec.audios.length) return;
+      if (!isBookFolder(rec)) return; // книга — папка без подпапок с аудиофайлами
       const prog = getBookProgress(rec);
       if (prog.status === "in_progress" && prog.lastUpdatedAt > 0){
         booksWithProgress.push({ rec, prog });
@@ -3127,11 +3142,9 @@
 
   function matchesCatalogFilter(rec){
     if (catalogSearchQuery){
-      const q = catalogSearchQuery.toLowerCase();
-      const inName = (rec.name || "").toLowerCase().includes(q);
-      const inDesc = (rec.descText || "").toLowerCase().includes(q);
-      const inSub = (rec.dirs || []).some(d => (d.name || "").toLowerCase().includes(q));
-      if (!inName && !inDesc && !inSub) return false;
+      // Поиск ведётся только по названию книги, заглавные и строчные буквы не различаются
+      const q = normalizeSearchText(catalogSearchQuery).trim();
+      if (!normalizeSearchText(rec.name).includes(q)) return false;
     }
     if (catalogStatusFilter !== "all"){
       const prog = getBookProgress(rec);
@@ -3300,10 +3313,10 @@
 
     const rootDirs = rootRec.dirs.map(d => foldersByPath.get(d.path) || createEmptyFolderRecord(d.path, d.name));
     // Разделяем корневые папки на:
-    // 1) Секции (папки, у которых есть подпапки и нет собственных аудиофайлов — например, жанры/авторы/серии)
-    // 2) Обычные папки-книги (у которых есть аудиофайлы, или они ещё грузятся, или пустые/с описанием без подпапок)
-    const sectionDirs = rootDirs.filter(r => r.loaded && r.dirs.length > 0 && r.audios.length === 0);
-    const directBookDirs = rootDirs.filter(r => !(r.loaded && r.dirs.length > 0 && r.audios.length === 0));
+    // 1) Разделы — папки, содержащие другие папки (по определению это не книги, например жанры/авторы/серии)
+    // 2) Карточки книг — папки без подпапок (книга — папка с аудиофайлами; пустые/ещё загружающиеся показывают как раньше)
+    const sectionDirs = rootDirs.filter(r => r.loaded && (r.dirs || []).length > 0);
+    const directBookDirs = rootDirs.filter(r => !(r.loaded && (r.dirs || []).length > 0));
 
     catalogContent.innerHTML = "";
     let totalVisibleCards = 0;
@@ -3350,7 +3363,7 @@
     const autoExpand = !!catalogSearchQuery || catalogStatusFilter !== "all";
     sectionDirs.forEach(secRec => {
       const subRecs = secRec.dirs.map(d => foldersByPath.get(d.path) || createEmptyFolderRecord(d.path, d.name));
-      const secTitleMatch = catalogSearchQuery && (secRec.name || "").toLowerCase().includes(catalogSearchQuery.toLowerCase());
+      const secTitleMatch = catalogSearchQuery && normalizeSearchText(secRec.name).includes(normalizeSearchText(catalogSearchQuery).trim());
       const filteredSubs = secTitleMatch ? subRecs.filter(r => {
         if (catalogStatusFilter === "all") return true;
         return getBookProgress(r).status === catalogStatusFilter;
@@ -3382,7 +3395,7 @@
         refreshFolderContents(secRec.path);
       });
       acts.appendChild(refreshSecBtn);
-      if (secRec.coverItem || secRec.descItem){
+      if (secRec.coverItem || secRec.descItem || (secRec.audios || []).length > 0){
         const openSecBtn = document.createElement("button");
         openSecBtn.type = "button";
         openSecBtn.className = "btn btn-sm btn-ghost";

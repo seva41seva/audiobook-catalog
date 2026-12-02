@@ -103,6 +103,9 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
       setBookCompleted,
       cancelBookListening,
       getBookProgress,
+      isBookFolder,
+      normalizeSearchText,
+      matchesCatalogFilter,
       collectFolderAudioEntries,
       renderBookDetailContent,
       openBookPage,
@@ -140,6 +143,8 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
         bookCancelPlayBtn: $("#bookCancelPlayBtn"),
         bookRefreshBtn: $("#bookRefreshBtn"),
         trackDoneBtn: $("#trackDoneBtn"),
+        catalogSearch: $("#catalogSearch"),
+        catalogSearchClear: $("#catalogSearchClear"),
         historyList: $("#historyList"),
         historyCount: $("#historyCount"),
         clearCompletedHistoryBtn: $("#clearCompletedHistoryBtn"),
@@ -543,3 +548,107 @@ test("index.html filters cleanup, book cancel listening, per-folder refresh & hi
   assert.equal(T.buildProgressPayload().historyClearedAt, clearedAt);
 });
 
+test("book concept: folder without subfolders with audio files; search by book title only, case-insensitive", () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../index.html"), "utf8");
+  const { T } = buildDomHarness(html, { apiBaseUrlOverride: "" });
+
+  // --- isBookFolder: книга — папка без подпапок с аудиофайлами ---
+  const leaf = T.createEmptyFolderRecord("/Книга", "Книга");
+  leaf.loaded = true;
+  leaf.audios = [{ name: "01.mp3", path: "/Книга/01.mp3", size: 1 }];
+  assert.equal(T.isBookFolder(leaf), true);
+
+  // Описание (txt) и обложка необязательны
+  const withAssets = T.createEmptyFolderRecord("/Полная книга", "Полная книга");
+  withAssets.loaded = true;
+  withAssets.audios = [{ name: "01.mp3", path: "/Полная книга/01.mp3", size: 1 }];
+  withAssets.descItem = { name: "description.txt", path: "/Полная книга/description.txt", mime_type: "text/plain" };
+  withAssets.coverItem = { name: "cover.jpg", path: "/Полная книга/cover.jpg", mime_type: "image/jpeg" };
+  assert.equal(T.isBookFolder(withAssets), true);
+
+  // Папка с подпапками — не книга, даже если в ней есть аудиофайлы
+  const withSubs = T.createEmptyFolderRecord("/Цикл", "Цикл");
+  withSubs.loaded = true;
+  withSubs.audios = [{ name: "00.mp3", path: "/Цикл/00.mp3", size: 1 }];
+  withSubs.dirs = [{ name: "Том 1", path: "/Цикл/Том 1" }];
+  assert.equal(T.isBookFolder(withSubs), false);
+
+  // Папка без аудиофайлов — не книга
+  const emptyLeaf = T.createEmptyFolderRecord("/Пусто", "Пусто");
+  emptyLeaf.loaded = true;
+  emptyLeaf.descItem = { name: "about.txt", path: "/Пусто/about.txt", mime_type: "text/plain" };
+  assert.equal(T.isBookFolder(emptyLeaf), false);
+
+  // --- normalizeSearchText: заглавные приравниваются к строчным (RU/EN) ---
+  assert.equal(T.normalizeSearchText("ВОЙНА"), "война");
+  assert.equal(T.normalizeSearchText("Ёлка"), "ёлка");
+  assert.equal(T.normalizeSearchText("ЁЛКА"), "ёлка");
+  assert.equal(T.normalizeSearchText("War and Peace"), "war and peace");
+
+  // --- поиск: только по названию книги, без учёта регистра (в запросе и в названии) ---
+  const mkBook = (path, name, descText) => {
+    const r = T.createEmptyFolderRecord(path, name);
+    r.loaded = true;
+    r.audios = [{ name: "01.mp3", path: path + "/01.mp3", size: 1 }];
+    r.descText = descText || "";
+    r.descLoaded = true;
+    return r;
+  };
+  const bookWar = mkBook("/Война и мир", "Война и мир", "роман о двенадцатом годе");
+  const bookHobbit = mkBook("/Хоббит", "Хоббит", "Кольцо ВСЕСИЛЬНО; в описании встречается слово ВОЙНА");
+  const bookEn = mkBook("/War and Peace", "War and Peace", "classic novel");
+  const bookYo = mkBook("/Ёлка", "Ёлка", "");
+  // Папка, у которой подпапка называется «Война» (названия подпапок больше не участвуют в поиске)
+  const folderWithDir = T.createEmptyFolderRecord("/Держатель", "Держатель");
+  folderWithDir.loaded = true;
+  folderWithDir.dirs = [{ name: "Война", path: "/Держатель/Война" }];
+
+  const rootRec = T.createEmptyFolderRecord("/", "Аудиотека");
+  rootRec.loaded = true;
+  rootRec.dirs = [
+    { name: "Война и мир", path: "/Война и мир" },
+    { name: "Хоббит", path: "/Хоббит" },
+    { name: "War and Peace", path: "/War and Peace" },
+    { name: "Ёлка", path: "/Ёлка" },
+    { name: "Держатель", path: "/Держатель" },
+  ];
+  [bookWar, bookHobbit, bookEn, bookYo, folderWithDir].forEach(r => T.foldersByPath.set(r.path, r));
+  T.foldersByPath.set("/", rootRec);
+
+  const typeSearch = (q) => {
+    T.dom.catalogSearch.value = q;
+    T.dom.catalogSearch.dispatchEvent({ type: "input" }); // тоже дёргает renderCatalog — не должен упасть
+  };
+
+  // Заглавными в запросе, смешанным регистром в данных → совпадает
+  typeSearch("ВОЙНА");
+  assert.equal(T.matchesCatalogFilter(bookWar), true);
+  assert.equal(T.matchesCatalogFilter(bookHobbit), false);   // совпадение только по описанию — больше не находим
+  assert.equal(T.matchesCatalogFilter(bookEn), false);
+  assert.equal(T.matchesCatalogFilter(folderWithDir), false); // совпадение по названию подпапки — больше не находим
+
+  // Строчными в запросе, заглавными в названии
+  typeSearch("война и мир");
+  assert.equal(T.matchesCatalogFilter(bookWar), true);
+
+  // Полностью заглавным названием
+  typeSearch("ВОЙНА И МИР");
+  assert.equal(T.matchesCatalogFilter(bookWar), true);
+
+  // Латынь, смешанный регистр с обеих сторон
+  typeSearch("wAr AnD pEaCE");
+  assert.equal(T.matchesCatalogFilter(bookEn), true);
+  assert.equal(T.matchesCatalogFilter(bookWar), false);
+
+  // Ё/ё в любом регистре
+  typeSearch("ЁЛКА");
+  assert.equal(T.matchesCatalogFilter(bookYo), true);
+  typeSearch("ёлка");
+  assert.equal(T.matchesCatalogFilter(bookYo), true);
+
+  // Сброс запроса возвращает все папки
+  typeSearch("");
+  assert.equal(T.matchesCatalogFilter(bookWar), true);
+  assert.equal(T.matchesCatalogFilter(bookHobbit), true);
+  assert.equal(T.matchesCatalogFilter(folderWithDir), true);
+});
