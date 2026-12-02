@@ -1018,7 +1018,7 @@
           <h2 id="bookTitle">—</h2>
           <div class="book-meta-pills" id="bookMetaPills"></div>
           <div class="book-actions">
-            <button class="btn btn-primary btn-lg hidden" type="button" id="bookListenBtn">
+            <button class="btn btn-primary btn-lg" type="button" id="bookListenBtn">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
               <span id="bookListenText">Слушать</span>
             </button>
@@ -3704,12 +3704,10 @@
       bookMetaPills.appendChild(pm);
     }
 
-    // Кнопки «Слушать» и «Отметить прослушанной» — только для книги (isBookFolder: папка БЕЗ подпапок
-    // с собственными аудиофайлами). Любой другой папке кнопки не показываем НИ НА ОДНОМ этапе:
-    // иначе «Слушать» (в т.ч. заглушки-«Загрузка…» и кнопки у смешанных папок с файлами и подпапками)
-    // мелькали бы или возвращались при загрузке, фоновом пересканировании каталога, синхронизации
-    // прогресса и повторных рендерах. Состояние загрузки показывает спиннер в строке статуса.
-    if (isBookFolder(rec)){
+    // Кнопки «Слушать» и «Отметить прослушанной» — только для папки с собственными аудиофайлами.
+    // Папка, где нет аудиофайлов, а лишь подпапки, — не книга: вложенный прогресс не делает её «слушаемой»,
+    // поэтому кнопки в блоке обложки не показываем.
+    if (audios.length > 0){
       bookListenBtn.classList.remove("hidden");
       bookListenBtn.disabled = false;
       if (prog.status === "in_progress" && prog.resumeItem){
@@ -3724,12 +3722,14 @@
       const isDone = prog.status === "done";
       bookMarkDoneBtn.classList.toggle("btn-done-active", isDone);
       bookMarkDoneBtn.textContent = isDone ? "↺ Снять отметку «Прослушано»" : "✓ Отметить прослушанной";
-    } else {
-      // Не книга (нет собственных аудиофайлов или есть подпапки) / содержимое ещё не загружено:
-      // кнопки скрываем полностью на всех этапах.
-      bookListenBtn.classList.add("hidden");
+    } else if (!rec.loaded){
+      bookListenBtn.classList.remove("hidden");
       bookListenBtn.disabled = true;
-      bookListenText.textContent = "Слушать";
+      bookListenText.textContent = "Загрузка…";
+      bookCancelPlayBtn.classList.add("hidden");
+      bookMarkDoneBtn.classList.add("hidden");
+    } else {
+      bookListenBtn.classList.add("hidden");
       bookCancelPlayBtn.classList.add("hidden");
       bookMarkDoneBtn.classList.add("hidden");
     }
