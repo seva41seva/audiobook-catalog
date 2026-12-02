@@ -139,6 +139,7 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
         catalogView: $("#catalogView"),
         adminView: $("#adminView"),
         bookMarkDoneBtn: $("#bookMarkDoneBtn"),
+        bookListenBtn: $("#bookListenBtn"),
         bookListenText: $("#bookListenText"),
         bookCancelPlayBtn: $("#bookCancelPlayBtn"),
         bookRefreshBtn: $("#bookRefreshBtn"),
@@ -651,4 +652,43 @@ test("book concept: folder without subfolders with audio files; search by book t
   assert.equal(T.matchesCatalogFilter(bookWar), true);
   assert.equal(T.matchesCatalogFilter(bookHobbit), true);
   assert.equal(T.matchesCatalogFilter(folderWithDir), true);
+});
+test("folder with only subfolders: hero cover block has no «Слушать»/«Отметить прослушанной» buttons", async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../index.html"), "utf8");
+  const { T } = buildDomHarness(html, { apiBaseUrlOverride: "" });
+  const rootUrl = T.getState().ROOT_URL;
+
+  // Раздел с подпапками, своего аудио нет
+  const subBook = T.createEmptyFolderRecord("/Раздел/Книга А", "Книга А");
+  subBook.loaded = true;
+  subBook.audios = [{ name: "01.mp3", path: "/Раздел/Книга А/01.mp3", size: 100 }];
+
+  const section = T.createEmptyFolderRecord("/Раздел", "Раздел");
+  section.loaded = true;
+  section.audios = [];
+  section.dirs = [{ name: "Книга А", path: "/Раздел/Книга А" }];
+
+  const rootRec = T.createEmptyFolderRecord("/", "Аудиотека");
+  rootRec.loaded = true;
+  rootRec.dirs = [{ name: "Раздел", path: "/Раздел" }];
+
+  T.foldersByPath.set("/", rootRec);
+  T.foldersByPath.set("/Раздел", section);
+  T.foldersByPath.set("/Раздел/Книга А", subBook);
+
+  // Вложенный прогресс: до изменений это включало бы «Продолжить прослушивание» и «Отметить прослушанной» в блоке обложки
+  T.upsertTrack(`${rootUrl}|||/Раздел/Книга А/01.mp3`, {
+    title: "01.mp3", duration: 600, position: 120, completed: false, lastPlayedAt: 1500, inHistory: true, bookPath: "/Раздел/Книга А",
+  });
+
+  // Страница раздела: кнопок «Слушать» / «Отметить прослушанной» быть не должно
+  await T.openBookPage("/Раздел");
+  assert.equal(T.dom.bookListenBtn.classList.contains("hidden"), true, "«Слушать» должна быть скрыта в папке без аудиофайлов");
+  assert.equal(T.dom.bookMarkDoneBtn.classList.contains("hidden"), true, "«Отметить прослушанной» должна быть скрыта в папке без аудиофайлов");
+  assert.equal(T.dom.bookCancelPlayBtn.classList.contains("hidden"), true, "«Отменить прослушивание» тоже скрывается (нечего отменять без собственных глав)");
+
+  // Страница книги с собственными аудиофайлами: кнопки на месте
+  await T.openBookPage("/Раздел/Книга А");
+  assert.equal(T.dom.bookListenBtn.classList.contains("hidden"), false, "«Слушать» должна быть видна для папки с аудиофайлами");
+  assert.equal(T.dom.bookMarkDoneBtn.classList.contains("hidden"), false, "«Отметить прослушанной» должна быть видна для папки с аудиофайлами");
 });
