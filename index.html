@@ -1018,7 +1018,7 @@
           <h2 id="bookTitle">—</h2>
           <div class="book-meta-pills" id="bookMetaPills"></div>
           <div class="book-actions">
-            <button class="btn btn-primary btn-lg" type="button" id="bookListenBtn">
+            <button class="btn btn-primary btn-lg hidden" type="button" id="bookListenBtn">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
               <span id="bookListenText">Слушать</span>
             </button>
@@ -2187,6 +2187,11 @@
     if (!rec) return false;
     if ((rec.dirs || []).length > 0) return false;
     return (rec.audios || []).length > 0;
+  }
+  // Есть ли в самой папке аудиофайлы (главы). Именно от этого зависит, показывать ли в блоке обложки
+  // кнопки «Слушать» и «Отметить прослушанной»: в папке-разделе (нет аудиофайлов, лишь подпапки) их быть не должно.
+  function hasOwnAudioFiles(rec){
+    return !!(rec && rec.audios && rec.audios.length > 0);
   }
 
   // ---------- ключи треков в папке ----------
@@ -3704,10 +3709,11 @@
       bookMetaPills.appendChild(pm);
     }
 
-    // Кнопки «Слушать» и «Отметить прослушанной» — только для папки с собственными аудиофайлами.
-    // Папка, где нет аудиофайлов, а лишь подпапки, — не книга: вложенный прогресс не делает её «слушаемой»,
-    // поэтому кнопки в блоке обложки не показываем.
-    if (audios.length > 0){
+    // Кнопки «Слушать» и «Отметить прослушанной» — только в книгах, то есть в папках, где есть собственные аудиофайлы.
+    // В папке-разделе (нет аудиофайлов, лишь подпапки) этих кнопок в блоке обложки нет ни на одном этапе:
+    // ни пока содержимое не загружено, ни после загрузки, ни при повторных рендерах (синхронизация прогресса,
+    // история, «Обновить»). О загрузке сообщает спиннер в строке статуса под кнопками.
+    if (hasOwnAudioFiles(rec)){
       bookListenBtn.classList.remove("hidden");
       bookListenBtn.disabled = false;
       if (prog.status === "in_progress" && prog.resumeItem){
@@ -3722,16 +3728,14 @@
       const isDone = prog.status === "done";
       bookMarkDoneBtn.classList.toggle("btn-done-active", isDone);
       bookMarkDoneBtn.textContent = isDone ? "↺ Снять отметку «Прослушано»" : "✓ Отметить прослушанной";
-    } else if (!rec.loaded){
-      bookListenBtn.classList.remove("hidden");
-      bookListenBtn.disabled = true;
-      bookListenText.textContent = "Загрузка…";
-      bookCancelPlayBtn.classList.add("hidden");
-      bookMarkDoneBtn.classList.add("hidden");
     } else {
+      // Не книга (нет собственных аудиофайлов) или содержимое ещё не загружено — кнопок нет.
       bookListenBtn.classList.add("hidden");
+      bookListenBtn.disabled = true;
+      bookListenText.textContent = "Слушать";
       bookCancelPlayBtn.classList.add("hidden");
       bookMarkDoneBtn.classList.add("hidden");
+      bookMarkDoneBtn.classList.remove("btn-done-active");
     }
 
     // Описание
@@ -5355,7 +5359,7 @@ function resumePendingAdvance(){
   bookListenBtn.addEventListener("click", () => {
     if (!activeBookPath) return;
     const rec = foldersByPath.get(activeBookPath);
-    if (!rec) return;
+    if (!rec || !hasOwnAudioFiles(rec)) return; // раздел без аудиофайлов: слушать нечего
     const prog = getBookProgress(rec);
     if (prog.resumeItem && prog.resumeBookPath){
       startBookPlayback(prog.resumeBookPath, prog.resumeItem, true);
@@ -5366,13 +5370,13 @@ function resumePendingAdvance(){
   bookCancelPlayBtn.addEventListener("click", () => {
     if (!activeBookPath) return;
     const rec = foldersByPath.get(activeBookPath);
-    if (!rec) return;
+    if (!rec || !hasOwnAudioFiles(rec)) return; // у раздела нет собственного прослушивания
     cancelBookListening(rec);
   });
   bookMarkDoneBtn.addEventListener("click", () => {
     if (!activeBookPath) return;
     const rec = foldersByPath.get(activeBookPath);
-    if (!rec) return;
+    if (!rec || !hasOwnAudioFiles(rec)) return; // раздел нельзя отметить прослушанной
     const prog = getBookProgress(rec);
     setBookCompleted(rec, prog.status !== "done");
   });

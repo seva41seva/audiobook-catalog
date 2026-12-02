@@ -692,3 +692,89 @@ test("folder with only subfolders: hero cover block has no «Слушать»/«
   assert.equal(T.dom.bookListenBtn.classList.contains("hidden"), false, "«Слушать» должна быть видна для папки с аудиофайлами");
   assert.equal(T.dom.bookMarkDoneBtn.classList.contains("hidden"), false, "«Отметить прослушанной» должна быть видна для папки с аудиофайлами");
 });
+test("hero buttons: only in folders with own audio files — at every stage (markup, loading, loaded, re-render, handlers)", async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../index.html"), "utf8");
+
+  // 1. Разметка: до первого рендера кнопки скрыты — «Слушать» не должна мелькать при переходе в раздел
+  const tagOf = (id) => (html.match(new RegExp(`<button[^>]*\\bid="${id}"[^>]*>`)) || [""])[0];
+  assert.match(tagOf("bookListenBtn"), /\bhidden\b/, "«Слушать» скрыта в разметке по умолчанию");
+  assert.match(tagOf("bookMarkDoneBtn"), /\bhidden\b/, "«Отметить прослушанной» скрыта в разметке по умолчанию");
+
+  // 2. Переход в раздел, содержимое которого ещё не загружено: кнопок нет сразу и после загрузки
+  const listings = {
+    "/": { name: "Аудиотека", items: [{ type: "dir", name: "Раздел", path: "/Раздел" }] },
+    "/Раздел": { name: "Раздел", items: [{ type: "dir", name: "Книга А", path: "/Раздел/Книга А" }] },
+    "/Раздел/Книга А": { name: "Книга А", items: [{ type: "file", name: "01.mp3", path: "/Раздел/Книга А/01.mp3", size: 100, mime_type: "audio/mpeg" }] },
+  };
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    const p = u.searchParams.get("path") || "/";
+    const listing = listings[p] || { name: p, items: [] };
+    const body = JSON.stringify({ type: "dir", name: listing.name, _embedded: { items: listing.items, total: listing.items.length } });
+    return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+  };
+
+  const { T } = buildDomHarness(html, { apiBaseUrlOverride: "", fetchImpl });
+  const rootUrl = T.getState().ROOT_URL;
+  const visible = (name) => !T.dom[name].classList.contains("hidden");
+
+  // Вложенный прогресс: раньше его хватало, чтобы в разделе появились кнопки
+  const nestedKey = `${rootUrl}|||/Раздел/Книга А/01.mp3`;
+  T.upsertTrack(nestedKey, { title: "01.mp3", duration: 600, position: 120, completed: false, lastPlayedAt: 1500, inHistory: true, bookPath: "/Раздел/Книга А" });
+
+  const nav = T.openBookPage("/Раздел"); // не ждём: проверяем состояние сразу после перехода
+  assert.equal(visible("bookListenBtn"), false, "раздел, содержимое ещё не загружено: «Слушать» скрыта");
+  assert.equal(visible("bookMarkDoneBtn"), false, "раздел, содержимое ещё не загружено: «Отметить прослушанной» скрыта");
+  assert.equal(visible("bookCancelPlayBtn"), false, "раздел, содержимое ещё не загружено: «Отменить прослушивание» скрыта");
+  assert.equal(T.dom.bookListenText.textContent, "Слушать", "на кнопке нет заглушки «Загрузка…»");
+
+  await nav;
+  assert.equal(T.getState().activeView, "book");
+  const section = T.foldersByPath.get("/Раздел");
+  assert.equal(section.loaded, true);
+  assert.equal(section.audios.length, 0);
+  assert.equal(section.dirs.length, 1);
+  assert.equal(visible("bookListenBtn"), false, "раздел загружен: «Слушать» скрыта");
+  assert.equal(visible("bookMarkDoneBtn"), false, "раздел загружен: «Отметить прослушанной» скрыта");
+  assert.equal(visible("bookCancelPlayBtn"), false, "раздел загружен: «Отменить прослушивание» скрыта");
+
+  // 3. Повторные рендеры (синхронизация прогресса, история, «Обновить») не возвращают кнопки
+  for (let i = 0; i < 5; i++){
+    T.renderBookDetailContent(section);
+    assert.equal(visible("bookListenBtn"), false, "раздел: «Слушать» скрыта на повторном рендере #" + i);
+    assert.equal(visible("bookMarkDoneBtn"), false, "раздел: «Отметить прослушанной» скрыта на повторном рендере #" + i);
+    assert.equal(visible("bookCancelPlayBtn"), false, "раздел: «Отменить прослушивание» скрыта на повторном рендере #" + i);
+  }
+
+  // 4. Даже программный клик по скрытым кнопкам раздела ничего не делает
+  T.dom.bookListenBtn.click();
+  T.dom.bookMarkDoneBtn.click();
+  T.dom.bookCancelPlayBtn.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(T.getState().activeView, "book", "клик по «Слушать» в разделе не открывает плеер");
+  assert.equal(T.getTrack(nestedKey).completed, false, "клик по «Отметить прослушанной» в разделе не трогает вложенные книги");
+  assert.equal(T.getTrack(nestedKey).position, 120, "клик по «Отменить прослушивание» в разделе не сбрасывает вложенный прогресс");
+
+  // 5. Книга (есть собственные аудиофайлы) — кнопки на месте
+  await T.openBookPage("/Раздел/Книга А");
+  assert.equal(visible("bookListenBtn"), true, "книга: «Слушать» видна");
+  assert.equal(visible("bookMarkDoneBtn"), true, "книга: «Отметить прослушанной» видна");
+
+  // Папка, где есть и аудиофайлы, и подпапки, — тоже книга: кнопки остаются
+  const mixed = T.createEmptyFolderRecord("/Микс", "Микс");
+  mixed.loaded = true;
+  mixed.audios = [{ name: "00.mp3", path: "/Микс/00.mp3", size: 1 }];
+  mixed.dirs = [{ name: "Книга А", path: "/Раздел/Книга А" }];
+  T.foldersByPath.set("/Микс", mixed);
+  T.renderBookDetailContent(mixed);
+  assert.equal(visible("bookListenBtn"), true, "папка с аудиофайлами и подпапками: «Слушать» видна");
+  assert.equal(visible("bookMarkDoneBtn"), true, "папка с аудиофайлами и подпапками: «Отметить прослушанной» видна");
+
+  // 6. Пустая папка (ни аудиофайлов, ни подпапок) — кнопок нет
+  const empty = T.createEmptyFolderRecord("/Пусто", "Пусто");
+  empty.loaded = true;
+  T.foldersByPath.set("/Пусто", empty);
+  T.renderBookDetailContent(empty);
+  assert.equal(visible("bookListenBtn"), false, "пустая папка: «Слушать» скрыта");
+  assert.equal(visible("bookMarkDoneBtn"), false, "пустая папка: «Отметить прослушанной» скрыта");
+});
