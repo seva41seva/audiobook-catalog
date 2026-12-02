@@ -3704,9 +3704,10 @@
       bookMetaPills.appendChild(pm);
     }
 
-    // Кнопка «Слушать» и кнопка отметки «Прослушано»
-    const playableCount = audios.length || prog.totalCount;
-    if (playableCount > 0){
+    // Кнопки «Слушать» и «Отметить прослушанной» — только для папки с собственными аудиофайлами.
+    // Папка, где нет аудиофайлов, а лишь подпапки, — не книга: вложенный прогресс не делает её «слушаемой»,
+    // поэтому кнопки в блоке обложки не показываем.
+    if (audios.length > 0){
       bookListenBtn.classList.remove("hidden");
       bookListenBtn.disabled = false;
       if (prog.status === "in_progress" && prog.resumeItem){
