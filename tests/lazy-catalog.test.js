@@ -247,3 +247,93 @@ test("lazy loading (cloud): global search finds books on unloaded levels via ser
   assert.ok(T.dom.catalogContent.children.length > 0, "search results section rendered");
   assert.ok(findNodeWithText(T.dom.catalogContent, "Книга Н"), "deep book visible without loading its folder");
 });
+
+function findImg(node, pred) {
+  if (!node) return null;
+  if (node.tagName === "IMG" && (!pred || pred(node))) return node;
+  for (const ch of node.children || []) {
+    const found = findImg(ch, pred);
+    if (found) return found;
+  }
+  return null;
+}
+
+test("section page («О разделе»): subfolder covers load and are rendered, not just the section cover", async () => {
+  // Облачный режим: сводки детей приходят с coverItem, но без готового URL обложки.
+  // Баг был в том, что URL резолвился в фоне, а сетка подпапок на странице раздела не перерисовывалась.
+  const recordOf = (p, name, dirs, audios, cover) => ({
+    path: p, name, parentPath: p === "/" ? "/" : "/" + p.split("/").filter(Boolean).slice(0, -1).join("/"),
+    dirs: dirs.map((d) => ({ name: d, path: p === "/" ? "/" + d : p + "/" + d })),
+    audios: audios.map((a) => ({ name: a, path: p + "/" + a, size: 100, mime_type: "audio/mpeg" })),
+    coverItem: cover ? { name: cover, path: p + "/" + cover, mime_type: "image/jpeg" } : null,
+    descItem: null, descText: "", descLoaded: true,
+  });
+  const summaryOf = (rec) => ({
+    path: rec.path, name: rec.name, dirCount: rec.dirs.length, audioCount: rec.audios.length,
+    coverItem: rec.coverItem, descItem: null, descPreview: "",
+  });
+  const root = recordOf("/", "Аудиотека", ["Раздел"], [], null);
+  const section = recordOf("/Раздел", "Раздел", ["Книга А"], [], "cover.jpg");
+  const bookA = recordOf("/Раздел/Книга А", "Книга А", [], ["01.mp3"], "cover.jpg");
+  const records = { "/": root, "/Раздел": section, "/Раздел/Книга А": bookA };
+
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    const action = u.searchParams.get("action");
+    let data = { ok: true };
+    if (action === "public/bootstrap") {
+      data = { ok: true, authEnabled: true, catalogPublicUrl: "https://disk.yandex.com/d/Qb_HBohs2k5iEg" };
+    } else if (action === "catalog/folder") {
+      const p = u.searchParams.get("path") || "/";
+      const children = u.searchParams.get("children") === "1";
+      const rec = records[p];
+      data = { ok: true, folder: rec, children: children ? Object.fromEntries(rec.dirs.map((d) => [d.path, summaryOf(records[d.path])])) : null, fromCache: true };
+    } else if (action === "disk/download") {
+      const p = u.searchParams.get("path") || "";
+      data = { ok: true, href: "https://dl.mock/cover?path=" + encodeURIComponent(p) };
+    }
+    const body = JSON.stringify(data);
+    return { ok: true, status: 200, text: async () => body, json: async () => data };
+  };
+
+  const { T } = buildDomHarness(HTML, { apiBaseUrlOverride: "https://functions.yandexcloud.net/testfunc", fetchImpl });
+  T.setUserForTest({ id: "u_1", name: "Слушатель", role: "user" }, "tok_1");
+  T.showView("catalog");
+  await T.loadCatalog(false);
+  await flushAsync();
+
+  // Открываем страницу раздела (как по кнопке «О разделе»)
+  await T.openBookPage("/Раздел");
+  await flushAsync();
+
+  assert.equal(T.getState().activeView, "book");
+  assert.equal(T.getState().activeBookPath, "/Раздел");
+  const sub = T.foldersByPath.get("/Раздел/Книга А");
+  assert.ok(sub.coverUrl, "subfolder cover URL must be resolved");
+  // Главное: обложка подпапки реально отрисована в сетке подпапок страницы раздела.
+  const img = findImg(T.dom.bookSubfoldersGrid, (n) => /cover/.test(String(n.src || "")));
+  assert.ok(img, "subfolder cover image must be rendered in the section page subfolder grid");
+});
+
+test("admin: «Прослушанные книги» is a collapsible button (renamed from «Популярные книги»), collapsed by default", () => {
+  assert.equal(HTML.includes("Популярные книги"), false, "old label removed");
+  assert.equal(HTML.includes("Прослушанные книги"), true, "new label present");
+  assert.equal(HTML.includes('id="adminBookStatsToggle"'), true, "toggle button exists");
+
+  const { T } = buildDomHarness(HTML, { apiBaseUrlOverride: "" });
+  const toggle = T.dom.adminBookStatsToggle;
+  const list = T.dom.adminBookStatsList;
+
+  // По умолчанию список свёрнут
+  assert.equal(list.classList.contains("hidden"), true, "list collapsed by default");
+
+  // Клик раскрывает
+  toggle.click();
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(list.classList.contains("hidden"), false, "list expanded on click");
+
+  // Повторный клик сворачивает
+  toggle.click();
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(list.classList.contains("hidden"), true, "list collapsed again on second click");
+});
