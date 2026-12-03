@@ -13,6 +13,10 @@
  *   YANDEX_ACCESS_TOKEN    — (необязательно) Запасной OAuth-токен администратора
  *   CATALOG_PUBLIC_URL     — Публичная ссылка на папку с книгами на Яндекс Диске
  *   ALLOWED_ORIGINS        — Разрешённые Origin для CORS (по умолчанию "*")
+ *   CATALOG_FOLDER_TTL_MS  — (необязательно) Свежесть кэша одной папки, мс (по умолчанию 6 часов)
+ *   CATALOG_REBUILD_BUDGET_MS   — (необязательно) Бюджет времени одного шага пересборки, мс (по умолчанию 45000)
+ *   CATALOG_REBUILD_CONCURRENCY — (необязательно) Параллельные чтения папок при пересборке (по умолчанию 6)
+ *   CATALOG_CHILDREN_LIVE_LIMIT — (необязательно) Сколько дочерних папок дочитывать вживую за запрос (по умолчанию 24)
  */
 
 const crypto = require("node:crypto");
@@ -27,6 +31,51 @@ const USER_SESSION_TTL_SEC = 90 * 24 * 3600;
 const ADMIN_SESSION_TTL_SEC = 30 * 24 * 3600;
 const MAX_PIN_ATTEMPTS = 5;
 const PIN_LOCK_MS = 15 * 60 * 1000;
+
+// -------------------- Ленивая загрузка каталога (по уровням) --------------------
+// Каталог больше не отдаётся одним гигантским JSON. Каждая папка кэшируется
+// отдельным файлом app:/cache/folders/<sha1(path)>.json, а клиент загружает
+// только тот уровень, на который смотрит пользователь:
+//   вход        -> catalog/folder?path=/&children=1   (корень + сводки дочерних папок)
+//   вход в раздел -> catalog/folder?path=<раздел>&children=1
+//   книга       -> catalog/folder?path=<книга>        (главы, обложка, описание)
+const FOLDER_CACHE_DIR = "app:/cache/folders";
+const CATALOG_META_PATH = "app:/cache/catalog-meta.json";
+const CATALOG_REBUILD_STATE_PATH = "app:/cache/rebuild-state.json";
+const LEGACY_CATALOG_INDEX_PATH = "app:/cache/catalog-index.json";
+const DEFAULT_FOLDER_TTL_MS = 6 * 60 * 60 * 1000;      // 6 часов свежести кэша папки
+const DEFAULT_REBUILD_BUDGET_MS = 45 * 1000;           // бюджет одного шага пересборки (таймаут функции 60 с)
+const DEFAULT_CHILDREN_LIVE_LIMIT = 24;                // сколько дочерних папок дочитываем вживую за один запрос
+const REBUILD_CONCURRENCY = 6;
+
+function envNumber(name) {
+  const raw = getEnv(name, "");
+  if (!raw) return NaN; // Number("") === 0 — пустая переменная не должна обнулять настройки
+  return Number(raw);
+}
+function getFolderTtlMs() {
+  const v = envNumber("CATALOG_FOLDER_TTL_MS");
+  return Number.isFinite(v) && v >= 60 * 1000 ? v : DEFAULT_FOLDER_TTL_MS;
+}
+function getRebuildBudgetMs() {
+  const v = envNumber("CATALOG_REBUILD_BUDGET_MS");
+  return Number.isFinite(v) && v >= 1 ? Math.min(v, 55 * 1000) : DEFAULT_REBUILD_BUDGET_MS;
+}
+function getRebuildConcurrency() {
+  const v = envNumber("CATALOG_REBUILD_CONCURRENCY");
+  return Number.isFinite(v) && v >= 1 ? Math.min(Math.floor(v), 12) : REBUILD_CONCURRENCY;
+}
+function getChildrenLiveLimit() {
+  const v = envNumber("CATALOG_CHILDREN_LIVE_LIMIT");
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_CHILDREN_LIVE_LIMIT;
+}
+function folderCachePath(normPath) {
+  const hash = crypto.createHash("sha1").update(normalizeDiskPath(normPath), "utf8").digest("hex");
+  return `${FOLDER_CACHE_DIR}/${hash}.json`;
+}
+function normalizeSearchText(s) {
+  return String(s == null ? "" : s).normalize("NFC").toLowerCase();
+}
 
 // Кэш access_token в памяти тёплого контейнера
 const tokenCache = {
@@ -388,6 +437,7 @@ async function ensureStorageInitialized(adminInfo = null, overrideToken = null) 
   for (const sub of APP_SUBFOLDERS) {
     await diskEnsureFolder(`app:/${sub}`, overrideToken);
   }
+  await diskEnsureFolder(FOLDER_CACHE_DIR, overrideToken);
   let config = await diskReadJson("app:/config.json", null, overrideToken);
   const now = Date.now();
   if (!config) {
@@ -652,123 +702,288 @@ async function fetchPublicTextFile(publicUrl, filePath, directHref = null) {
   return decodeTextBuffer(buf);
 }
 
-async function rebuildCatalogCache(overrideToken = null) {
-  const publicUrl = getCatalogPublicUrl();
-  const folders = {};
-  const queue = ["/"];
-  const visited = new Set();
-  let audioCount = 0;
-  let bookCount = 0;
+// Собирает запись одной папки из публичного API Яндекс Диска (1 уровень, без рекурсии).
+async function buildFolderRecordFromPublic(normPath, publicUrl = getCatalogPublicUrl()) {
+  const res = await listPublicFolder(publicUrl, normPath);
+  const items = res.items || [];
+  const dirs = items
+    .filter((it) => it && it.type === "dir")
+    .map((d) => ({
+      name: d.name,
+      path: normalizeDiskPath(d.path || `${normPath === "/" ? "" : normPath}/${d.name}`),
+    }))
+    .sort(naturalSort);
 
-  async function processFolder(normPath) {
-    const res = await listPublicFolder(publicUrl, normPath);
-    const items = res.items || [];
-    const dirs = items
-      .filter((it) => it && it.type === "dir")
-      .map((d) => ({
-        name: d.name,
-        path: normalizeDiskPath(d.path || `${normPath === "/" ? "" : normPath}/${d.name}`),
-      }))
-      .sort(naturalSort);
+  const audios = items
+    .filter(isAudioFileItem)
+    .map((a) => ({
+      name: a.name,
+      path: normalizeDiskPath(a.path || `${normPath === "/" ? "" : normPath}/${a.name}`),
+      size: a.size,
+      mime_type: a.mime_type,
+    }))
+    .sort(naturalSort);
 
-    const audios = items
-      .filter(isAudioFileItem)
-      .map((a) => ({
-        name: a.name,
-        path: normalizeDiskPath(a.path || `${normPath === "/" ? "" : normPath}/${a.name}`),
-        size: a.size,
-        mime_type: a.mime_type,
-      }))
-      .sort(naturalSort);
+  const coverRaw = pickCoverItem(items);
+  const descRaw = pickDescItem(items);
 
-    const coverRaw = pickCoverItem(items);
-    const descRaw = pickDescItem(items);
-
-    const coverItem = coverRaw
-      ? {
-          name: coverRaw.name,
-          path: normalizeDiskPath(coverRaw.path || `${normPath === "/" ? "" : normPath}/${coverRaw.name}`),
-          mime_type: coverRaw.mime_type,
-        }
-      : null;
-
-    const descItem = descRaw
-      ? {
-          name: descRaw.name,
-          path: normalizeDiskPath(descRaw.path || `${normPath === "/" ? "" : normPath}/${descRaw.name}`),
-          mime_type: descRaw.mime_type,
-        }
-      : null;
-
-    let descText = "";
-    if (descItem) {
-      try {
-        descText = await fetchPublicTextFile(publicUrl, descItem.path, descRaw.file || null);
-      } catch {
-        descText = "";
+  const coverItem = coverRaw
+    ? {
+        name: coverRaw.name,
+        path: normalizeDiskPath(coverRaw.path || `${normPath === "/" ? "" : normPath}/${coverRaw.name}`),
+        mime_type: coverRaw.mime_type,
       }
-    }
+    : null;
 
-    const parentSegs = normPath.split("/").filter(Boolean);
-    parentSegs.pop();
-    const pPath = parentSegs.length ? `/${parentSegs.join("/")}` : "/";
-
-    folders[normPath] = {
-      path: normPath,
-      name: res.name || (normPath === "/" ? "Аудиотека" : normPath.split("/").pop()),
-      parentPath: pPath,
-      dirs,
-      audios,
-      coverItem,
-      descItem,
-      descText,
-      descLoaded: true,
-    };
-
-    if (audios.length > 0) {
-      audioCount += audios.length;
-      bookCount += 1;
-    }
-
-    const depth = normPath === "/" ? 0 : normPath.split("/").filter(Boolean).length;
-    if (depth < 3) {
-      for (const d of dirs) {
-        if (!visited.has(d.path)) queue.push(d.path);
+  const descItem = descRaw
+    ? {
+        name: descRaw.name,
+        path: normalizeDiskPath(descRaw.path || `${normPath === "/" ? "" : normPath}/${descRaw.name}`),
+        mime_type: descRaw.mime_type,
       }
+    : null;
+
+  let descText = "";
+  if (descItem) {
+    try {
+      descText = await fetchPublicTextFile(publicUrl, descItem.path, descRaw.file || null);
+    } catch {
+      descText = "";
     }
   }
 
-  // Сначала корень
-  visited.add("/");
-  await processFolder("/");
+  const parentSegs = normPath.split("/").filter(Boolean);
+  parentSegs.pop();
+  const pPath = parentSegs.length ? `/${parentSegs.join("/")}` : "/";
 
-  // Затем параллельный обход подпапок
-  const CONCURRENCY = 6;
-  async function worker() {
-    while (queue.length) {
-      const p = queue.shift();
-      if (!p || visited.has(p)) continue;
-      visited.add(p);
-      try {
-        await processFolder(p);
-      } catch {
-        // Пропускаем проблемную папку, чтобы не сорвать весь индекс
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
-
-  const indexDoc = {
-    version: 1,
-    rootUrl: publicUrl,
+  return {
+    path: normPath,
+    name: res.name || (normPath === "/" ? "Аудиотека" : normPath.split("/").pop()),
+    parentPath: pPath,
+    dirs,
+    audios,
+    coverItem,
+    descItem,
+    descText,
+    descLoaded: true,
     generatedAt: Date.now(),
-    folderCount: Object.keys(folders).length,
-    bookCount,
-    audioCount,
-    folders,
   };
-  await diskWriteJson("app:/cache/catalog-index.json", indexDoc, overrideToken);
-  return indexDoc;
+}
+
+// Краткая сводка папки для карточек каталога: без списков глав и полных описаний,
+// чтобы ответ «корень + дети» оставался маленьким даже для тысяч книг.
+function folderSummary(rec) {
+  return {
+    path: rec.path,
+    name: rec.name,
+    parentPath: rec.parentPath,
+    dirCount: (rec.dirs || []).length,
+    audioCount: (rec.audios || []).length,
+    coverItem: rec.coverItem || null,
+    descItem: rec.descItem || null,
+    descPreview: String(rec.descText || "").replace(/\s+/g, " ").trim().slice(0, 200),
+    generatedAt: rec.generatedAt || 0,
+  };
+}
+
+// Дедупликация одновременных запросов одной и той же папки в тёплом контейнере.
+const folderRecordInFlight = new Map();
+let folderCacheDirEnsured = false;
+
+async function getFolderRecord(normPath, { force = false, overrideToken = null } = {}) {
+  const norm = normalizeDiskPath(normPath);
+  const inflightKey = `${force ? "f" : "c"}:${norm}`;
+  if (folderRecordInFlight.has(inflightKey)) return folderRecordInFlight.get(inflightKey);
+
+  const promise = (async () => {
+    const cacheFile = folderCachePath(norm);
+    if (!force) {
+      const cached = await diskReadJson(cacheFile, null, overrideToken);
+      if (cached && cached.path === norm && Date.now() - (cached.generatedAt || 0) < getFolderTtlMs()) {
+        return { record: cached, fromCache: true };
+      }
+    }
+    const record = await buildFolderRecordFromPublic(norm);
+    try {
+      if (!folderCacheDirEnsured) {
+        await diskEnsureFolder(FOLDER_CACHE_DIR, overrideToken);
+        folderCacheDirEnsured = true;
+      }
+      await diskWriteJson(cacheFile, record, overrideToken);
+    } catch {
+      // Кэш — оптимизация: если запись не удалась, всё равно отдаём свежие данные.
+    }
+    return { record, fromCache: false };
+  })();
+
+  folderRecordInFlight.set(inflightKey, promise);
+  try {
+    return await promise;
+  } finally {
+    folderRecordInFlight.delete(inflightKey);
+  }
+}
+
+// Лёгкий мета-индекс: имена/счётчики всех папок. Нужен для поиска и статистики,
+// читается целиком только там, где это действительно требуется (не при входе в каталог).
+async function readCatalogMeta(overrideToken = null) {
+  const meta = await diskReadJson(CATALOG_META_PATH, null, overrideToken);
+  if (meta && meta.folders) return meta;
+  // Совместимость: старый монолитный индекс ещё не мигрирован.
+  const legacy = await diskReadJson(LEGACY_CATALOG_INDEX_PATH, null, overrideToken);
+  if (legacy && legacy.folders) {
+    const folders = {};
+    Object.values(legacy.folders).forEach((f) => {
+      if (!f || !f.path) return;
+      folders[f.path] = {
+        name: f.name,
+        parentPath: f.parentPath,
+        audioCount: (f.audios || []).length,
+        dirCount: (f.dirs || []).length,
+      };
+    });
+    return {
+      version: 2,
+      rootUrl: legacy.rootUrl || getCatalogPublicUrl(),
+      generatedAt: legacy.generatedAt || 0,
+      folderCount: legacy.folderCount || Object.keys(folders).length,
+      bookCount: legacy.bookCount || 0,
+      audioCount: legacy.audioCount || 0,
+      folders,
+      legacy: true,
+    };
+  }
+  return null;
+}
+
+function catalogMetaCounters(meta) {
+  let folderCount = 0;
+  let bookCount = 0;
+  let audioCount = 0;
+  Object.values(meta.folders || {}).forEach((f) => {
+    if (!f || f.error) return;
+    folderCount++;
+    if ((f.audioCount || 0) > 0) {
+      bookCount++;
+      audioCount += f.audioCount || 0;
+    }
+  });
+  return { folderCount, bookCount, audioCount };
+}
+
+// Пошаговая пересборка кэша: обходит дерево в ширину, пишет кэш каждой папки
+// отдельно и укладывается в бюджет времени. Если не успела — сохраняет очередь
+// и продолжается следующим вызовом (клиент-админка вызывает автоматически).
+async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } = {}) {
+  const publicUrl = getCatalogPublicUrl();
+  const budgetMs = getRebuildBudgetMs();
+  const concurrency = getRebuildConcurrency();
+  const startedAt = Date.now();
+
+  await diskEnsureFolder(FOLDER_CACHE_DIR, overrideToken);
+  folderCacheDirEnsured = true;
+
+  let meta = reset ? null : await diskReadJson(CATALOG_META_PATH, null, overrideToken);
+  if (!meta || meta.rootUrl !== publicUrl || !meta.folders) {
+    meta = { version: 2, rootUrl: publicUrl, generatedAt: 0, folders: {} };
+  }
+  let state = reset ? null : await diskReadJson(CATALOG_REBUILD_STATE_PATH, null, overrideToken);
+  if (!state || !Array.isArray(state.queue)) {
+    state = { queue: ["/"], startedAt: Date.now(), processedTotal: 0 };
+  }
+
+  const queue = state.queue.filter((p) => p && !meta.folders[p]);
+  let processed = 0;
+
+  // Хотя бы один пакет за вызов — чтобы пересборка всегда продвигалась вперёд.
+  while (queue.length && (processed === 0 || Date.now() - startedAt < budgetMs)) {
+    const batch = [];
+    while (batch.length < concurrency && queue.length) {
+      const p = queue.shift();
+      if (!p || meta.folders[p]) continue;
+      batch.push(p);
+      meta.folders[p] = { placeholder: true }; // резерв, чтобы не поставить папку в очередь дважды
+    }
+    if (!batch.length) break;
+
+    const results = await Promise.all(
+      batch.map(async (p) => {
+        try {
+          return { path: p, record: await buildFolderRecordFromPublic(p, publicUrl) };
+        } catch {
+          return { path: p, error: true };
+        }
+      })
+    );
+
+    for (const r of results) {
+      if (r.error) {
+        const segs = r.path.split("/").filter(Boolean);
+        segs.pop();
+        meta.folders[r.path] = {
+          name: r.path === "/" ? "Аудиотека" : r.path.split("/").pop(),
+          parentPath: segs.length ? `/${segs.join("/")}` : "/",
+          audioCount: 0,
+          dirCount: 0,
+          error: true,
+        };
+        continue;
+      }
+      const rec = r.record;
+      meta.folders[r.path] = {
+        name: rec.name,
+        parentPath: rec.parentPath,
+        audioCount: rec.audios.length,
+        dirCount: rec.dirs.length,
+      };
+      try {
+        await diskWriteJson(folderCachePath(r.path), rec, overrideToken);
+      } catch {
+        // не срываем обход из-за одной папки
+      }
+      // В отличие от старой версии (глубина 3), обходим дерево целиком —
+      // книги любой вложенности попадают в кэш и поиск.
+      for (const d of rec.dirs) {
+        if (!meta.folders[d.path]) queue.push(d.path);
+      }
+    }
+    processed += batch.length;
+  }
+
+  const done = queue.length === 0;
+  const counters = catalogMetaCounters(meta);
+  meta.generatedAt = Date.now();
+  meta.folderCount = counters.folderCount;
+  meta.bookCount = counters.bookCount;
+  meta.audioCount = counters.audioCount;
+  const processedTotal = (state.processedTotal || 0) + processed;
+
+  await diskWriteJson(CATALOG_META_PATH, meta, overrideToken);
+  if (done) {
+    await diskDelete(CATALOG_REBUILD_STATE_PATH, overrideToken).catch(() => {});
+    // Старый монолитный индекс больше не нужен и только тормозил бы старых клиентов.
+    await diskDelete(LEGACY_CATALOG_INDEX_PATH, overrideToken).catch(() => {});
+  } else {
+    await diskWriteJson(CATALOG_REBUILD_STATE_PATH, {
+      queue,
+      startedAt: state.startedAt || startedAt,
+      processedTotal,
+    }, overrideToken);
+  }
+
+  return {
+    done,
+    processed,
+    processedTotal,
+    remaining: queue.length,
+    cacheInfo: {
+      exists: true,
+      generatedAt: meta.generatedAt,
+      folderCount: counters.folderCount,
+      bookCount: counters.bookCount,
+      audioCount: counters.audioCount,
+    },
+  };
 }
 
 // -------------------- Агрегация статистики для админки --------------------
@@ -787,11 +1002,11 @@ async function mapWithConcurrency(items, limit, fn) {
 }
 
 async function buildAdminUsersAndStats(overrideToken = null) {
-  const [config, userItems, progressItems, catalogIndex] = await Promise.all([
+  const [config, userItems, progressItems, catalogMeta] = await Promise.all([
     diskReadJson("app:/config.json", {}, overrideToken),
     diskListAppDir("app:/users", overrideToken),
     diskListAppDir("app:/progress", overrideToken),
-    diskReadJson("app:/cache/catalog-index.json", null, overrideToken),
+    readCatalogMeta(overrideToken),
   ]);
 
   const userFiles = userItems.filter((it) => it.type === "file" && /\.json$/i.test(it.name));
@@ -808,12 +1023,12 @@ async function buildAdminUsersAndStats(overrideToken = null) {
     if (p && p.userId) progressMap.set(p.userId, p);
   });
 
-  // Индекс книг по путям, если кэш собран
+  // Индекс книг по путям из лёгкого мета-индекса (имена + счётчики, без списков глав)
   const bookAudioTotals = new Map();
-  if (catalogIndex && catalogIndex.folders) {
-    Object.values(catalogIndex.folders).forEach((f) => {
-      if (f && Array.isArray(f.audios) && f.audios.length > 0) {
-        bookAudioTotals.set(f.path, { name: f.name, totalFiles: f.audios.length });
+  if (catalogMeta && catalogMeta.folders) {
+    Object.entries(catalogMeta.folders).forEach(([p, f]) => {
+      if (f && !f.error && (f.audioCount || 0) > 0) {
+        bookAudioTotals.set(p, { name: f.name, totalFiles: f.audioCount });
       }
     });
   }
@@ -954,13 +1169,13 @@ async function buildAdminUsersAndStats(overrideToken = null) {
     users: usersOut,
     bookStats: summary.bookStats,
     totals: summary.totals,
-    cacheInfo: catalogIndex
+    cacheInfo: catalogMeta
       ? {
           exists: true,
-          generatedAt: catalogIndex.generatedAt || 0,
-          folderCount: catalogIndex.folderCount || 0,
-          bookCount: catalogIndex.bookCount || 0,
-          audioCount: catalogIndex.audioCount || 0,
+          generatedAt: catalogMeta.generatedAt || 0,
+          folderCount: catalogMeta.folderCount || 0,
+          bookCount: catalogMeta.bookCount || 0,
+          audioCount: catalogMeta.audioCount || 0,
         }
       : { exists: false },
   };
@@ -1250,9 +1465,68 @@ async function handleAction(action, method, query, body, headers) {
   }
 
   // 8. Каталог и прокси публичного Яндекс Диска (для авторизованных)
+
+  // Ленивая загрузка по уровням: одна папка (+ при children=1 краткие сводки её
+  // дочерних папок). Ответ маленький и не растёт вместе со всем каталогом.
+  if (action === "catalog/folder" && method === "GET") {
+    await requireAuth(headers, false);
+    const norm = normalizeDiskPath(query.path || "/");
+    if (norm.split("/").some((seg) => seg === "..")) {
+      throw httpError(400, "Некорректный путь папки.");
+    }
+    const force = query.force === "1";
+    const wantChildren = query.children === "1";
+    const { record, fromCache } = await getFolderRecord(norm, { force });
+
+    let children = null;
+    if (wantChildren) {
+      children = {};
+      let liveBudget = getChildrenLiveLimit();
+      const ttl = getFolderTtlMs();
+      await mapWithConcurrency(record.dirs || [], 8, async (d) => {
+        try {
+          if (!force) {
+            const cached = await diskReadJson(folderCachePath(d.path), null);
+            if (cached && cached.path === d.path && Date.now() - (cached.generatedAt || 0) < ttl) {
+              children[d.path] = folderSummary(cached);
+              return;
+            }
+          }
+          if (liveBudget <= 0) {
+            // Бюджет живых чтений исчерпан — клиент догрузит остаток фоном сам.
+            children[d.path] = { path: d.path, name: d.name, pending: true };
+            return;
+          }
+          liveBudget--;
+          const { record: childRec } = await getFolderRecord(d.path, { force });
+          children[d.path] = folderSummary(childRec);
+        } catch {
+          children[d.path] = { path: d.path, name: d.name, pending: true };
+        }
+      });
+    }
+    return { ok: true, folder: record, children, fromCache };
+  }
+
+  // Глобальный поиск по лёгкому мета-индексу (имена папок + счётчики).
+  if (action === "catalog/search" && method === "GET") {
+    await requireAuth(headers, false);
+    const q = normalizeSearchText(query.q || "").trim();
+    if (!q) return { ok: true, matches: [], metaReady: false };
+    const meta = await readCatalogMeta();
+    if (!meta || !meta.folders) return { ok: true, matches: [], metaReady: false };
+    const matches = Object.entries(meta.folders)
+      .filter(([p, f]) => f && !f.error && p !== "/" && normalizeSearchText(f.name).includes(q))
+      .map(([p, f]) => ({ path: p, name: f.name, audioCount: f.audioCount || 0, dirCount: f.dirCount || 0 }))
+      .sort(naturalSort)
+      .slice(0, 60);
+    return { ok: true, matches, metaReady: true, generatedAt: meta.generatedAt || 0 };
+  }
+
+  // Совместимость со старыми клиентами: монолитный индекс, если он ещё существует.
   if (action === "catalog/index" && method === "GET") {
     await requireAuth(headers, false);
-    const index = await diskReadJson("app:/cache/catalog-index.json", null);
+    const index = await diskReadJson(LEGACY_CATALOG_INDEX_PATH, null);
     return { ok: true, cached: Boolean(index), index };
   }
 
@@ -1290,7 +1564,7 @@ async function handleAction(action, method, query, body, headers) {
       APP_SUBFOLDERS.map(async (f) => ({ name: f, exists: await diskCheckExists(`app:/${f}`) }))
     );
     const config = await diskReadJson("app:/config.json", null);
-    const cacheIndex = await diskReadJson("app:/cache/catalog-index.json", null);
+    const catalogMeta = await readCatalogMeta();
     return {
       ok: true,
       env: {
@@ -1307,13 +1581,13 @@ async function handleAction(action, method, query, body, headers) {
             adminLogin: config.adminLogin || "",
           }
         : null,
-      cacheInfo: cacheIndex
+      cacheInfo: catalogMeta
         ? {
             exists: true,
-            generatedAt: cacheIndex.generatedAt,
-            folderCount: cacheIndex.folderCount,
-            bookCount: cacheIndex.bookCount,
-            audioCount: cacheIndex.audioCount,
+            generatedAt: catalogMeta.generatedAt,
+            folderCount: catalogMeta.folderCount,
+            bookCount: catalogMeta.bookCount,
+            audioCount: catalogMeta.audioCount,
           }
         : { exists: false },
     };
@@ -1333,21 +1607,14 @@ async function handleAction(action, method, query, body, headers) {
     };
   }
 
+  // Пошаговая пересборка: один вызов укладывается в бюджет времени и возвращает
+  // done=false с остатком очереди, если каталог большой. Админка вызывает её
+  // повторно (reset=true только для первого вызова), пока done не станет true.
   if (action === "admin/cache-rebuild" && method === "POST") {
     await requireAuth(headers, true);
     await ensureStorageInitialized();
-    const indexDoc = await rebuildCatalogCache();
-    return {
-      ok: true,
-      cacheInfo: {
-        exists: true,
-        generatedAt: indexDoc.generatedAt,
-        folderCount: indexDoc.folderCount,
-        bookCount: indexDoc.bookCount,
-        audioCount: indexDoc.audioCount,
-      },
-      index: indexDoc,
-    };
+    const result = await rebuildCatalogCacheChunk({ reset: Boolean(body && body.reset) });
+    return { ok: true, ...result };
   }
 
   if (action === "admin/stats" && method === "GET") {
@@ -1411,11 +1678,11 @@ async function handleAction(action, method, query, body, headers) {
 
   if (action === "admin/backup" && method === "GET") {
     await requireAuth(headers, true);
-    const [config, userItems, progressItems, catalogIndex] = await Promise.all([
+    const [config, userItems, progressItems, catalogMeta] = await Promise.all([
       diskReadJson("app:/config.json", {}),
       diskListAppDir("app:/users"),
       diskListAppDir("app:/progress"),
-      diskReadJson("app:/cache/catalog-index.json", null),
+      readCatalogMeta(),
     ]);
     const users = (
       await mapWithConcurrency(
@@ -1447,7 +1714,8 @@ async function handleAction(action, method, query, body, headers) {
         config,
         users,
         progress,
-        catalogIndex,
+        // Лёгкий мета-индекс вместо полного дерева: бэкап не раздувается вместе с каталогом.
+        catalogMeta,
       },
     };
   }
@@ -1551,4 +1819,13 @@ exports._internal = {
   normalizeTrackRecord,
   isAllowedAdminYandexUser,
   tokenCache,
+  folderCachePath,
+  folderSummary,
+  normalizeSearchText,
+  readCatalogMeta,
+  rebuildCatalogCacheChunk,
+  FOLDER_CACHE_DIR,
+  CATALOG_META_PATH,
+  CATALOG_REBUILD_STATE_PATH,
+  LEGACY_CATALOG_INDEX_PATH,
 };

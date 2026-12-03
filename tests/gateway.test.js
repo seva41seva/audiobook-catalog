@@ -78,6 +78,8 @@ function createMockPlatform() {
       // Публичный диск (должен вызываться БЕЗ Authorization заголовка!)
       if (u.pathname === "/v1/disk/public/resources") {
         publicAuthHeadersSeen.push(headers.Authorization || headers.authorization || null);
+        // Небольшая сетевая задержка, чтобы бюджет времени пересборки был наблюдаем в тестах
+        await new Promise((r) => setTimeout(r, 3));
         const dirPath = u.searchParams.get("path") || "/";
         const node = publicTree[dirPath];
         if (!node) return jsonRes(404, { message: "Not found" });
@@ -452,17 +454,89 @@ test("Cloud Function end-to-end flow: admin OAuth, invites, PIN auth, lockout, p
     assert.equal(syncAfterClear.data.progress.tracks[trackKey3].inHistory, true);
     assert.equal(syncAfterClear.data.progress.tracks[trackKey3].position, 95);
 
-    // 7. Catalog cache rebuild & public proxy WITHOUT Authorization header + windows-1251 decoding
-    const rebuild = await invoke(gw.handler, "admin/cache-rebuild", "POST", { token: adminToken });
+    // 7. Ленивый каталог: пошаговая пересборка, поуровневые ответы, поиск + windows-1251
+    const rebuild = await invoke(gw.handler, "admin/cache-rebuild", "POST", { token: adminToken, body: { reset: true } });
     assert.equal(rebuild.statusCode, 200);
+    assert.equal(rebuild.data.done, true);
+    assert.equal(rebuild.data.cacheInfo.folderCount, 4);
     assert.equal(rebuild.data.cacheInfo.bookCount, 2);
     assert.equal(rebuild.data.cacheInfo.audioCount, 3);
-    assert.equal(rebuild.data.index.folders["/Книга 1"].descText, "Привет мир");
     assert.ok(platform.getPublicAuthHeaders().every((h) => h === null));
 
+    // Кэш хранится по папкам + лёгкий мета-индекс; старый монолитный индекс удалён
+    assert.ok(platform.appFiles.has(gw._internal.CATALOG_META_PATH));
+    assert.ok(platform.appFiles.has(gw._internal.folderCachePath("/Книга 1")));
+    assert.ok(platform.appFiles.has(gw._internal.folderCachePath("/Цикл/Том 1")));
+    assert.equal(platform.appFiles.has(gw._internal.LEGACY_CATALOG_INDEX_PATH), false);
+    assert.equal(platform.appFiles.has(gw._internal.CATALOG_REBUILD_STATE_PATH), false);
+
+    // Уровень 1: корень + краткие сводки дочерних папок (без списков глав и полных описаний)
+    const level1 = await invoke(gw.handler, "catalog/folder", "GET", { token: mamaToken, query: { path: "/", children: "1" } });
+    assert.equal(level1.statusCode, 200);
+    assert.equal(level1.data.fromCache, true);
+    assert.equal(level1.data.folder.path, "/");
+    assert.equal(level1.data.children["/Книга 1"].audioCount, 2);
+    assert.equal(level1.data.children["/Книга 1"].dirCount, 0);
+    assert.equal(level1.data.children["/Книга 1"].audios, undefined);
+    assert.equal(level1.data.children["/Книга 1"].descText, undefined);
+    assert.ok(level1.data.children["/Книга 1"].descPreview.includes("Привет мир"));
+    assert.equal(level1.data.children["/Цикл"].dirCount, 1);
+    assert.equal(level1.data.children["/Цикл"].audioCount, 0);
+
+    // Уровень 2: открытие книги возвращает её главы и описание (windows-1251 декодирован)
+    const book = await invoke(gw.handler, "catalog/folder", "GET", { token: mamaToken, query: { path: "/Книга 1" } });
+    assert.equal(book.statusCode, 200);
+    assert.equal(book.data.fromCache, true);
+    assert.equal(book.data.folder.audios.length, 2);
+    assert.equal(book.data.folder.descText, "Привет мир");
+    assert.equal(book.data.children, null);
+
+    // Книга глубже старой границы «глубина 3» тоже попадает в кэш (ленивый обход без лимита глубины)
+    const deep = await invoke(gw.handler, "catalog/folder", "GET", { token: mamaToken, query: { path: "/Цикл/Том 1" } });
+    assert.equal(deep.statusCode, 200);
+    assert.equal(deep.data.folder.audios.length, 1);
+
+    // Глобальный поиск по мета-индексу, без учёта регистра
+    const found = await invoke(gw.handler, "catalog/search", "GET", { token: mamaToken, query: { q: "КНИГА" } });
+    assert.equal(found.statusCode, 200);
+    assert.equal(found.data.metaReady, true);
+    assert.deepEqual(found.data.matches.map((m) => m.path), ["/Книга 1"]);
+    const notFound = await invoke(gw.handler, "catalog/search", "GET", { token: mamaToken, query: { q: "нет такой книги" } });
+    assert.deepEqual(notFound.data.matches, []);
+
+    // Ленивые эндпоинты требуют авторизации
+    const unauthFolder = await invoke(gw.handler, "catalog/folder", "GET", { query: { path: "/" } });
+    assert.equal(unauthFolder.statusCode, 401);
+
+    // Совместимость: монолитный индекс после миграции больше не отдаётся
     const catIdx = await invoke(gw.handler, "catalog/index", "GET", { token: mamaToken });
     assert.equal(catIdx.statusCode, 200);
-    assert.equal(catIdx.data.cached, true);
+    assert.equal(catIdx.data.cached, false);
+
+    // Пошаговая пересборка: маленький бюджет + параллелизм 1 => несколько вызовов с продолжением
+    process.env.CATALOG_REBUILD_BUDGET_MS = "1";
+    process.env.CATALOG_REBUILD_CONCURRENCY = "1";
+    let steps = 0;
+    let chunk = null;
+    let resetFlag = true;
+    do {
+      chunk = await invoke(gw.handler, "admin/cache-rebuild", "POST", { token: adminToken, body: { reset: resetFlag } });
+      resetFlag = false;
+      assert.equal(chunk.statusCode, 200);
+      steps++;
+      assert.ok(steps < 20, "rebuild must converge");
+      if (!chunk.data.done) {
+        // Между шагами очередь сохранена и может быть продолжена
+        assert.ok(platform.appFiles.has(gw._internal.CATALOG_REBUILD_STATE_PATH));
+      }
+    } while (chunk.data.done === false);
+    assert.ok(steps >= 3, "4 folders with concurrency 1 and tiny budget should take several steps, got " + steps);
+    assert.equal(chunk.data.cacheInfo.folderCount, 4);
+    assert.equal(chunk.data.cacheInfo.bookCount, 2);
+    assert.equal(chunk.data.cacheInfo.audioCount, 3);
+    assert.equal(platform.appFiles.has(gw._internal.CATALOG_REBUILD_STATE_PATH), false);
+    delete process.env.CATALOG_REBUILD_BUDGET_MS;
+    delete process.env.CATALOG_REBUILD_CONCURRENCY;
 
     const diskTxt = await invoke(gw.handler, "disk/text", "GET", {
       token: mamaToken,
@@ -482,6 +556,9 @@ test("Cloud Function end-to-end flow: admin OAuth, invites, PIN auth, lockout, p
     const backup = await invoke(gw.handler, "admin/backup", "GET", { token: adminToken });
     assert.equal(backup.statusCode, 200);
     assert.equal(backup.data.backup.users[0].pinHash, undefined);
+    // Бэкап содержит лёгкий мета-индекс, а не полное дерево каталога
+    assert.equal(backup.data.backup.catalogMeta.folders["/Книга 1"].audioCount, 2);
+    assert.equal(backup.data.backup.catalogIndex, undefined);
 
     // 9. Admin reset PIN invalidates old tokenVersion
     const nameHash = stats.data.users[0].nameHash;
@@ -522,6 +599,96 @@ test("Cloud Function end-to-end flow: admin OAuth, invites, PIN auth, lockout, p
     assert.equal(del.statusCode, 200);
     const afterDelStats = await invoke(gw.handler, "admin/stats", "GET", { token: adminToken });
     assert.equal(afterDelStats.data.users.length, 0);
+  } finally {
+    global.fetch = origFetch;
+    Object.keys(process.env).forEach((k) => {
+      if (!(k in envBackup)) delete process.env[k];
+      else process.env[k] = envBackup[k];
+    });
+  }
+});
+
+test("Cloud Function lazy catalog: cold cache reads live, caches per folder, respects children budget and TTL", async () => {
+  const envBackup = { ...process.env };
+  process.env.YANDEX_CLIENT_ID = "cid_123";
+  process.env.YANDEX_CLIENT_SECRET = "csec_456";
+  process.env.ADMIN_YANDEX_ID = "100500,admin_user";
+  process.env.SESSION_SECRET = "super-secret-key-for-tests-123456";
+  process.env.CATALOG_PUBLIC_URL = "https://disk.yandex.com/d/Qb_HBohs2k5iEg";
+  delete process.env.YANDEX_REFRESH_TOKEN;
+  delete process.env.YANDEX_ACCESS_TOKEN;
+  delete process.env.CATALOG_FOLDER_TTL_MS;
+  delete process.env.CATALOG_CHILDREN_LIVE_LIMIT;
+
+  const platform = createMockPlatform();
+  const origFetch = global.fetch;
+  global.fetch = platform.mockFetch;
+
+  const modPath = path.resolve(__dirname, "../cloud-function/index.js");
+  delete require.cache[modPath];
+  const gw = require(modPath);
+
+  try {
+    const adminLogin = await invoke(gw.handler, "auth/admin-yandex", "POST", {
+      body: { code: "oauth_code_lazy", redirectUri: "https://seva41seva.github.io/audiobook-catalog/" },
+    });
+    assert.equal(adminLogin.statusCode, 200);
+    const adminToken = adminLogin.data.sessionToken;
+
+    // Холодный кэш (пересборка не запускалась): уровень 1 читается вживую и кэшируется по папкам
+    assert.equal(platform.appFiles.has(gw._internal.folderCachePath("/")), false);
+    const cold = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/", children: "1" } });
+    assert.equal(cold.statusCode, 200);
+    assert.equal(cold.data.fromCache, false);
+    assert.equal(cold.data.folder.path, "/");
+    assert.equal(cold.data.children["/Книга 1"].audioCount, 2);
+    assert.equal(cold.data.children["/Цикл"].dirCount, 1);
+    assert.ok(platform.appFiles.has(gw._internal.folderCachePath("/")));
+    assert.ok(platform.appFiles.has(gw._internal.folderCachePath("/Книга 1")));
+    assert.ok(platform.appFiles.has(gw._internal.folderCachePath("/Цикл")));
+    // Внуки не читаются на уровне 1 — только прямые дети
+    assert.equal(platform.appFiles.has(gw._internal.folderCachePath("/Цикл/Том 1")), false);
+
+    // Повторный запрос — уже из кэша
+    const warm = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/", children: "1" } });
+    assert.equal(warm.data.fromCache, true);
+    assert.equal(warm.data.children["/Книга 1"].audioCount, 2);
+
+    // Бюджет дочитывания исчерпан -> оставшиеся дети помечаются pending (клиент догрузит фоном)
+    process.env.CATALOG_CHILDREN_LIVE_LIMIT = "0";
+    const budgeted = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/Цикл", children: "1" } });
+    assert.equal(budgeted.statusCode, 200);
+    assert.equal(budgeted.data.children["/Цикл/Том 1"].pending, true);
+    assert.equal(budgeted.data.children["/Цикл/Том 1"].audioCount, undefined);
+    delete process.env.CATALOG_CHILDREN_LIVE_LIMIT;
+
+    // Без бюджета тот же уровень доедает внука вживую
+    const full = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/Цикл", children: "1" } });
+    assert.equal(full.data.children["/Цикл/Том 1"].audioCount, 1);
+    assert.equal(full.data.children["/Цикл/Том 1"].pending, undefined);
+
+    // Протухший кэш (TTL) перечитывается вживую
+    const cacheFile = gw._internal.folderCachePath("/Книга 1");
+    const stale = JSON.parse(platform.appFiles.get(cacheFile));
+    stale.generatedAt = 0;
+    platform.appFiles.set(cacheFile, JSON.stringify(stale));
+    const refreshed = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/Книга 1" } });
+    assert.equal(refreshed.data.fromCache, false);
+    assert.equal(refreshed.data.folder.audios.length, 2);
+
+    // force=1 перечитывает даже свежий кэш
+    const forced = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/Книга 1", force: "1" } });
+    assert.equal(forced.data.fromCache, false);
+
+    // Поиск без мета-индекса (пересборка не запускалась) мягко сообщает metaReady=false
+    const noMeta = await invoke(gw.handler, "catalog/search", "GET", { token: adminToken, query: { q: "книга" } });
+    assert.equal(noMeta.statusCode, 200);
+    assert.equal(noMeta.data.metaReady, false);
+    assert.deepEqual(noMeta.data.matches, []);
+
+    // Защита от выхода за пределы каталога
+    const traversal = await invoke(gw.handler, "catalog/folder", "GET", { token: adminToken, query: { path: "/../секрет" } });
+    assert.equal(traversal.statusCode, 400);
   } finally {
     global.fetch = origFetch;
     Object.keys(process.env).forEach((k) => {
