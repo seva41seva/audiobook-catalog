@@ -821,6 +821,21 @@
   }
   .admin-kpi .kpi-val{font-size:24px; font-weight:800; line-height:1.15; letter-spacing:-.02em}
   .admin-kpi .kpi-lbl{font-size:12.5px; color:var(--muted); margin-top:4px}
+  .admin-collapse-toggle{
+    width:100%; display:flex; align-items:center; justify-content:space-between; gap:10px;
+    margin:14px 0 10px; padding:11px 14px; cursor:pointer; user-select:none;
+    background:#0d1017; border:1px solid var(--line); border-radius:12px;
+    color:var(--text); font-size:15px; font-weight:700; text-align:left;
+    transition:border-color .15s, background .15s;
+  }
+  .admin-collapse-toggle:hover{border-color:var(--accent); background:#11151f}
+  .admin-collapse-toggle .admin-collapse-chevron{
+    color:var(--muted); font-size:13px; transition:transform .18s ease;
+  }
+  .admin-collapse-toggle[aria-expanded="true"] .admin-collapse-chevron{transform:rotate(180deg)}
+  .admin-collapse-toggle .admin-collapse-count{
+    color:var(--muted); font-size:12.5px; font-weight:600; margin-left:auto; margin-right:6px;
+  }
   .invite-link-row{display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px}
   .invite-link-row input{
     flex:1 1 260px; background:#0d1017; border:1px solid var(--line); color:#b9d9ff;
@@ -1282,8 +1297,12 @@
         <div class="admin-kpi"><div class="kpi-val">—</div><div class="kpi-lbl">Файлов прослушано</div></div>
         <div class="admin-kpi"><div class="kpi-val">—</div><div class="kpi-lbl">Часов прослушано</div></div>
       </div>
-      <h3 style="margin:14px 0 10px; font-size:15px">Популярные книги</h3>
-      <div id="adminBookStatsList"><p class="empty">Данных пока нет.</p></div>
+      <button class="admin-collapse-toggle" type="button" id="adminBookStatsToggle" aria-expanded="false" aria-controls="adminBookStatsList">
+        <span>📚 Прослушанные книги</span>
+        <span class="admin-collapse-count" id="adminBookStatsCount"></span>
+        <span class="admin-collapse-chevron" aria-hidden="true">▾</span>
+      </button>
+      <div id="adminBookStatsList" class="hidden"><p class="empty">Данных пока нет.</p></div>
     </section>
 
     <!-- Пользователи -->
@@ -1544,6 +1563,8 @@
   const adminInviteMeta = $("#adminInviteMeta");
   const adminKpiGrid = $("#adminKpiGrid");
   const adminBookStatsList = $("#adminBookStatsList");
+  const adminBookStatsToggle = $("#adminBookStatsToggle");
+  const adminBookStatsCount = $("#adminBookStatsCount");
   const adminUsersCount = $("#adminUsersCount");
   const adminUsersList = $("#adminUsersList");
   const adminFolderPills = $("#adminFolderPills");
@@ -1714,6 +1735,7 @@
   let activeView = "catalog"; // catalog | book | player
   let activeBookPath = null;
   let catalogRenderTimer = null;
+  let bookSubfoldersRenderTimer = null;
   let skipNextPausedSave = false;
   let historyShowAll = false;
   // Глобальный поиск по серверному мета-индексу (работает даже для незагруженных уровней)
@@ -3188,7 +3210,7 @@
                 const sub = await fetchFolderDetails(d.path, false);
                 if (sub.coverItem) await ensureFolderCoverUrl(sub, false);
                 if (sub.descItem && !sub.descLoaded) await ensureFolderDescription(sub);
-                scheduleCatalogRender();
+                scheduleActiveViewRender();
               }catch(e){}
             }
           })());
@@ -3198,7 +3220,7 @@
       }finally{
         secRec._childrenLoading = false;
         secRec._childrenPromise = null;
-        scheduleCatalogRender();
+        scheduleActiveViewRender();
         hydrateVisibleCatalogAssets(scanToken);
       }
     });
@@ -3229,6 +3251,26 @@
       catalogRenderTimer = null;
       if (activeView === "catalog") renderCatalog();
     }, 90);
+  }
+
+  // Перерисовка сетки подпапок открытой книги/раздела. Нужна, когда обложки
+  // подпапок догружаются в фоне: без этого карточки на странице раздела
+  // оставались бы без обложек до следующей навигации.
+  function scheduleBookSubfoldersRender(){
+    if (bookSubfoldersRenderTimer) return;
+    bookSubfoldersRenderTimer = setTimeout(() => {
+      bookSubfoldersRenderTimer = null;
+      if (activeView === "book" && activeBookPath){
+        const rec = foldersByPath.get(activeBookPath);
+        if (rec) renderBookSubfolders(rec);
+      }
+    }, 90);
+  }
+
+  // Обновляем тот вид, который сейчас открыт (каталог или страница книги/раздела).
+  function scheduleActiveViewRender(){
+    scheduleCatalogRender();
+    scheduleBookSubfoldersRender();
   }
 
   // ---------- Ленивая загрузка каталога по уровням ----------
@@ -3372,12 +3414,12 @@
         const rec = queue.shift();
         if (rec.coverItem && !rec.coverUrl){
           await ensureFolderCoverUrl(rec, false);
-          scheduleCatalogRender();
+          scheduleActiveViewRender();
         }
         // Полные описания нужны только загруженным папкам; карточкам-сводкам хватает descPreview.
         if (rec.loaded && rec.descItem && !rec.descLoaded){
           await ensureFolderDescription(rec);
-          scheduleCatalogRender();
+          scheduleActiveViewRender();
         }
       }
     }
@@ -4058,13 +4100,16 @@
     }
     if (tasks.length) await Promise.all(tasks);
 
-    // Если в книге есть подпапки, догружаем их уровень параллельно (в облачном
+    // Если в книге/разделе есть подпапки, догружаем их уровень параллельно (в облачном
     // режиме — один запрос со сводками), а не последовательно по одной папке.
     if (rec.dirs && rec.dirs.length){
       await ensureSectionChildrenLoaded(rec);
       if (activeView !== "book" || activeBookPath !== norm) return;
       renderBookSubfolders(rec);
-      hydrateVisibleCatalogAssets(scanToken);
+      // Догружаем обложки подпапок и перерисовываем сетку по мере готовности,
+      // иначе карточки подпапок на странице раздела остались бы без обложек.
+      await hydrateVisibleCatalogAssets(scanToken);
+      if (activeView === "book" && activeBookPath === norm) renderBookSubfolders(rec);
     }
   }
 
@@ -6411,13 +6456,14 @@ function resumePendingAdvance(){
       });
     }
 
-    // Популярность книг
+    // Прослушанные книги (раскрывающийся список; состояние раскрытия сохраняем между обновлениями)
     const bStats = (statsRes && statsRes.bookStats) || [];
+    adminBookStatsCount.textContent = bStats.length ? (bStats.length + " " + plural(bStats.length, "книга", "книги", "книг")) : "";
     adminBookStatsList.innerHTML = "";
     if (!bStats.length){
       adminBookStatsList.innerHTML = '<p class="empty">Статистика по книгам появится, когда пользователи начнут слушать.</p>';
     } else {
-      bStats.slice(0, 20).forEach(b => {
+      bStats.slice(0, 50).forEach(b => {
         const row = document.createElement("div");
         row.className = "admin-book-stat";
         const left = document.createElement("div");
@@ -6458,6 +6504,12 @@ function resumePendingAdvance(){
 
   adminBackBtn.addEventListener("click", () => navigateTo("catalog"));
   adminRefreshBtn.addEventListener("click", () => loadAdminDashboard());
+  // «Прослушанные книги» — раскрывающийся список (по умолчанию свёрнут).
+  adminBookStatsToggle.addEventListener("click", () => {
+    const expanded = adminBookStatsToggle.getAttribute("aria-expanded") === "true";
+    adminBookStatsToggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+    adminBookStatsList.classList.toggle("hidden", expanded);
+  });
   adminCopyRefreshTokenBtn.addEventListener("click", async () => {
     if (!pendingSetupRefreshToken) return;
     const ok = await copyTextToClipboard(pendingSetupRefreshToken);
@@ -6509,21 +6561,40 @@ function resumePendingAdvance(){
   adminRebuildCacheBtn.addEventListener("click", async () => {
     adminRebuildCacheBtn.disabled = true;
     setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог и пересобираем кэш по папкам…</span>');
+    // Шаг пересборки может не уложиться в таймаут шлюза (HTTP 504/502/503 или обрыв).
+    // Это не потеря прогресса: сервер сохраняет очередь, и следующий вызов с reset=false
+    // продолжает с того же места. Поэтому такие ошибки мягко ретраим, а не валим всю пересборку.
+    const isTransient = (err) => {
+      const sc = err && err.statusCode;
+      return sc === 504 || sc === 502 || sc === 503 || sc === 429 ||
+        (err && (err.name === "AbortError" || /timeout|abort|network|fetch/i.test(String(err.message || ""))));
+    };
     try{
-      // Большой каталог не успевает за один вызов функции (таймаут 60 с), поэтому
-      // пересборка идёт порциями: сервер сохраняет очередь, клиент продолжает сам.
       let reset = true;
       let res = null;
       let guard = 0;
-      do{
-        res = await apiRequest("admin/cache-rebuild", { method: "POST", body: { reset }, timeoutMs: 90000 });
-        reset = false;
+      let transientRetries = 0;
+      while (guard < 400){
         guard++;
-        if (res && res.done === false){
-          setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог… обработано папок: ' +
-            (res.processedTotal || 0) + ', осталось: ' + (res.remaining || 0) + '</span>');
+        try{
+          res = await apiRequest("admin/cache-rebuild", { method: "POST", body: { reset }, timeoutMs: 90000 });
+        }catch(err){
+          if (isTransient(err) && transientRetries < 8){
+            transientRetries++;
+            reset = false; // продолжаем с сохранённой очереди, а не начинаем заново
+            setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Шлюз не успел ответить (шаг ' +
+              transientRetries + '/8) — продолжаем пересборку с того же места…</span>');
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          throw err;
         }
-      }while (res && res.done === false && guard < 200);
+        reset = false;
+        transientRetries = 0;
+        if (!res || res.done !== false) break;
+        setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог… обработано папок: ' +
+          (res.processedTotal || 0) + ', осталось: ' + (res.remaining || 0) + '</span>');
+      }
       if (res && res.done === false){
         setStatusBox(adminStatus, "<span>⚠</span><span>Пересборка не завершена — нажмите кнопку ещё раз, она продолжится с того же места.</span>", "error");
       } else {
@@ -6533,7 +6604,8 @@ function resumePendingAdvance(){
         loadAdminDashboard();
       }
     }catch(err){
-      setStatusBox(adminStatus, "<span>⚠</span><span>" + escapeHtml(err.message || "Ошибка сборки кэша") + "</span>", "error");
+      setStatusBox(adminStatus, "<span>⚠</span><span>" + escapeHtml(err.message || "Ошибка сборки кэша") +
+        " Если ошибка повторяется, уменьшите CATALOG_REBUILD_BUDGET_MS в настройках функции.</span>", "error");
     }finally{
       adminRebuildCacheBtn.disabled = false;
     }

@@ -44,7 +44,10 @@ const CATALOG_META_PATH = "app:/cache/catalog-meta.json";
 const CATALOG_REBUILD_STATE_PATH = "app:/cache/rebuild-state.json";
 const LEGACY_CATALOG_INDEX_PATH = "app:/cache/catalog-index.json";
 const DEFAULT_FOLDER_TTL_MS = 6 * 60 * 60 * 1000;      // 6 часов свежести кэша папки
-const DEFAULT_REBUILD_BUDGET_MS = 45 * 1000;           // бюджет одного шага пересборки (таймаут функции 60 с)
+// Бюджет одного шага пересборки. Держим заметно ниже таймаута функции (60 с):
+// после цикла нужно ещё записать мета-индекс и очередь, а «медленная» папка
+// (много файлов + описание) может добавить несколько секунд сверх бюджета.
+const DEFAULT_REBUILD_BUDGET_MS = 20 * 1000;
 const DEFAULT_CHILDREN_LIVE_LIMIT = 24;                // сколько дочерних папок дочитываем вживую за один запрос
 const REBUILD_CONCURRENCY = 6;
 
@@ -368,7 +371,7 @@ async function diskReadJson(appPath, fallback = null, overrideToken = null) {
   }
 }
 
-async function diskWriteJson(appPath, data, overrideToken = null) {
+async function diskWriteJson(appPath, data, overrideToken = null, pretty = true) {
   const res = await diskApiFetch(
     `/resources/upload?path=${encodeURIComponent(appPath)}&overwrite=true`,
     { method: "GET" },
@@ -378,10 +381,13 @@ async function diskWriteJson(appPath, data, overrideToken = null) {
   if (!res.ok || !meta.href) {
     throw httpError(502, `Ошибка подготовки записи ${appPath}: ${meta.message || res.status}`);
   }
+  // Кэш каталога и мета-индекс пишем компактно (без отступов): они большие,
+  // и лишние пробелы заметно увеличивают время записи/чтения на каждый шаг.
+  const body = pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
   const upRes = await fetch(meta.href, {
     method: meta.method || "PUT",
     headers: { "Content-Type": "application/json; charset=utf-8" },
-    body: JSON.stringify(data, null, 2),
+    body,
   });
   if (!upRes.ok) {
     throw httpError(502, `Ошибка записи файла ${appPath}: HTTP ${upRes.status}`);
@@ -654,7 +660,9 @@ function pickDescItem(items) {
 async function listPublicFolder(publicUrl, path = "/") {
   const cleanFolder = cleanYandexUrl(publicUrl);
   const normPath = normalizeDiskPath(path);
-  const limit = 100;
+  // Большая страница = меньше последовательных запросов к Яндексу для папок
+  // с сотнями глав (это одна из причин, почему шаг пересборки не укладывался в таймаут).
+  const limit = 1000;
   let allItems = [];
   let offset = 0;
   let total = Infinity;
@@ -809,7 +817,7 @@ async function getFolderRecord(normPath, { force = false, overrideToken = null }
         await diskEnsureFolder(FOLDER_CACHE_DIR, overrideToken);
         folderCacheDirEnsured = true;
       }
-      await diskWriteJson(cacheFile, record, overrideToken);
+      await diskWriteJson(cacheFile, record, overrideToken, false);
     } catch {
       // Кэш — оптимизация: если запись не удалась, всё равно отдаём свежие данные.
     }
@@ -897,8 +905,12 @@ async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } 
 
   // Хотя бы один пакет за вызов — чтобы пересборка всегда продвигалась вперёд.
   while (queue.length && (processed === 0 || Date.now() - startedAt < budgetMs)) {
+    // Ближе к дедлайну берём пакеты поменьше: «медленная» папка (сотни глав +
+    // описание) не должна утащить весь шаг за таймаут функции (HTTP 504).
+    const remaining = budgetMs - (Date.now() - startedAt);
+    const batchSize = remaining < 6000 ? 1 : concurrency;
     const batch = [];
-    while (batch.length < concurrency && queue.length) {
+    while (batch.length < batchSize && queue.length) {
       const p = queue.shift();
       if (!p || meta.folders[p]) continue;
       batch.push(p);
@@ -916,6 +928,7 @@ async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } 
       })
     );
 
+    const cacheWrites = [];
     for (const r of results) {
       if (r.error) {
         const segs = r.path.split("/").filter(Boolean);
@@ -936,17 +949,17 @@ async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } 
         audioCount: rec.audios.length,
         dirCount: rec.dirs.length,
       };
-      try {
-        await diskWriteJson(folderCachePath(r.path), rec, overrideToken);
-      } catch {
-        // не срываем обход из-за одной папки
-      }
+      // Записи кэша — параллельно и компактно, а не по одной последовательно.
+      cacheWrites.push(
+        diskWriteJson(folderCachePath(r.path), rec, overrideToken, false).catch(() => {})
+      );
       // В отличие от старой версии (глубина 3), обходим дерево целиком —
       // книги любой вложенности попадают в кэш и поиск.
       for (const d of rec.dirs) {
         if (!meta.folders[d.path]) queue.push(d.path);
       }
     }
+    await Promise.all(cacheWrites);
     processed += batch.length;
   }
 
@@ -958,7 +971,7 @@ async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } 
   meta.audioCount = counters.audioCount;
   const processedTotal = (state.processedTotal || 0) + processed;
 
-  await diskWriteJson(CATALOG_META_PATH, meta, overrideToken);
+  await diskWriteJson(CATALOG_META_PATH, meta, overrideToken, false);
   if (done) {
     await diskDelete(CATALOG_REBUILD_STATE_PATH, overrideToken).catch(() => {});
     // Старый монолитный индекс больше не нужен и только тормозил бы старых клиентов.
@@ -968,7 +981,7 @@ async function rebuildCatalogCacheChunk({ reset = false, overrideToken = null } 
       queue,
       startedAt: state.startedAt || startedAt,
       processedTotal,
-    }, overrideToken);
+    }, overrideToken, false);
   }
 
   return {
@@ -1612,8 +1625,11 @@ async function handleAction(action, method, query, body, headers) {
   // повторно (reset=true только для первого вызова), пока done не станет true.
   if (action === "admin/cache-rebuild" && method === "POST") {
     await requireAuth(headers, true);
-    await ensureStorageInitialized();
-    const result = await rebuildCatalogCacheChunk({ reset: Boolean(body && body.reset) });
+    const reset = Boolean(body && body.reset);
+    // Полная инициализация app:/ нужна только на первом шаге; на продолжениях
+    // это лишние запросы к Диску, съедающие бюджет шага (риск HTTP 504).
+    if (reset) await ensureStorageInitialized();
+    const result = await rebuildCatalogCacheChunk({ reset });
     return { ok: true, ...result };
   }
 

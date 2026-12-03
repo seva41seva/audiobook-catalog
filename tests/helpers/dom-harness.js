@@ -167,6 +167,10 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
         continueShelf: $("#continueShelf"),
         continueShelfGrid: $("#continueShelfGrid"),
         bookSubfoldersGrid: $("#bookSubfoldersGrid"),
+        bookSubfoldersCard: $("#bookSubfoldersCard"),
+        adminBookStatsToggle: $("#adminBookStatsToggle"),
+        adminBookStatsList: $("#adminBookStatsList"),
+        adminBookStatsCount: $("#adminBookStatsCount"),
       },
     };
     })();`
