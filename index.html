@@ -1716,6 +1716,9 @@
   let catalogRenderTimer = null;
   let skipNextPausedSave = false;
   let historyShowAll = false;
+  // Глобальный поиск по серверному мета-индексу (работает даже для незагруженных уровней)
+  let catalogSearchServerTimer = null;
+  let serverSearchState = { query: "", matches: [], ready: false };
 
   // ---------- storage (изоляция по пользователю + совместимость с локальным режимом) ----------
   function isCloudMode(){ return !!API_BASE; }
@@ -2663,10 +2666,72 @@
     return true;
   }
 
+  // Прогресс незагруженной книги по сохранённым трекам (bookPath известен из истории).
+  // Полное число глав берём из серверной сводки (audioCount), поэтому бейджи и фильтры
+  // работают сразу, без загрузки содержимого папки.
+  function getBookProgressFromTracks(folder){
+    const empty = { status: "new", pct: 0, resumeItem: null, resumeBookPath: null, resumeTrack: null, finishedCount: 0, totalCount: 0, lastUpdatedAt: 0 };
+    if (!folder) return empty;
+    const allTracks = loadTracks();
+    const trs = Object.entries(allTracks)
+      .map(([key, tr]) => ({ key, tr }))
+      .filter(({ tr }) => tr && tr.bookPath === folder.path);
+    if (!trs.length) return empty;
+    const total = Math.max(folder.audioCount || 0, trs.length);
+    let finishedCount = 0;
+    let startedCount = 0;
+    let pctSum = 0;
+    let best = null;
+    trs.forEach(({ key, tr }) => {
+      if (tr.completed){
+        finishedCount++;
+        pctSum += 1;
+      } else if (tr.position > 5){
+        startedCount++;
+        pctSum += (tr.duration && tr.duration > 0) ? Math.min(1, tr.position / tr.duration) : 0.1;
+      }
+      const ts = tr.lastPlayedAt || tr.updatedAt || 0;
+      const bestTs = best ? (best.tr.lastPlayedAt || best.tr.updatedAt || 0) : 0;
+      if ((tr.position > 5 || tr.inHistory) && (!best || ts > bestTs)) best = { key, tr };
+    });
+    const pct = total ? Math.round((pctSum / total) * 100) : 0;
+    let status = "new";
+    if (finishedCount >= total && total > 0) status = "done";
+    else if (startedCount > 0 || finishedCount > 0) status = "in_progress";
+
+    let resume = best;
+    if (resume && resume.tr.completed){
+      const unfinished = trs.find(({ tr }) => !tr.completed);
+      if (unfinished) resume = unfinished;
+    }
+    if (!resume) resume = trs.find(({ tr }) => !tr.completed) || trs[0];
+    const parsed = resume ? parseFolderFileKey(resume.key) : null;
+    const resumeItem = resume ? {
+      name: resume.tr.title || titleFromUrl(resume.key),
+      path: (parsed && parsed.filePath) || resume.tr.filePath || null,
+      size: resume.tr.size,
+      mime_type: resume.tr.mime,
+    } : null;
+    return {
+      status,
+      pct,
+      resumeItem,
+      resumeBookPath: folder.path,
+      resumeTrack: resume ? resume.tr : null,
+      finishedCount,
+      totalCount: total,
+      lastUpdatedAt: best ? (best.tr.lastPlayedAt || best.tr.updatedAt || 0) : 0,
+    };
+  }
+
   // Сводный прогресс по папке-книге (с учётом вложенных подпапок и ручных отметок)
   function getBookProgress(folder){
     const entries = collectFolderAudioEntries(folder);
     if (!entries.length){
+      // Книга ещё не загружена, но сводка знает число глав — считаем прогресс по трекам.
+      if (folder && !folder.loaded && (folder.audioCount || 0) > 0){
+        return getBookProgressFromTracks(folder);
+      }
       return { status: "new", pct: 0, resumeItem: null, resumeBookPath: null, resumeTrack: null, finishedCount: 0, totalCount: 0, lastUpdatedAt: 0 };
     }
     const allTracks = loadTracks();
@@ -2761,7 +2826,7 @@
   function saveCatalogCache(){
     const out = {};
     foldersByPath.forEach((f, p) => {
-      if (!f.loaded) return;
+      if (!f.loaded && !f.summaryLoaded) return;
       out[p] = {
         path: f.path,
         name: f.name,
@@ -2772,6 +2837,11 @@
         descItem: f.descItem ? {name: f.descItem.name, path: normalizeDiskPath(f.descItem.path), mime_type: f.descItem.mime_type} : null,
         descText: f.descLoaded ? f.descText : null,
         descLoaded: !!f.descLoaded,
+        loaded: !!f.loaded,
+        audioCount: f.audioCount,
+        dirCount: f.dirCount,
+        descPreview: f.descPreview || "",
+        summaryLoaded: !!f.summaryLoaded,
       };
     });
     saveJSON(LS_CATALOG_CACHE, { rootUrl: ROOT_URL, cachedAt: Date.now(), folders: out });
@@ -2793,6 +2863,12 @@
       loaded: false,
       loading: false,
       error: null,
+      // Краткая сводка с сервера (уровень выше загружен, сама папка ещё нет):
+      // позволяет рисовать информативные карточки без загрузки содержимого.
+      audioCount: null,
+      dirCount: null,
+      descPreview: "",
+      summaryLoaded: false,
     };
   }
 
@@ -2810,6 +2886,17 @@
     rec.error = null;
     rec._promise = (async () => {
       try{
+        // Облачный режим: сначала пробуем серверный кэш папки (1 запрос, без обращения к Яндексу).
+        if (isCloudAuthenticated()){
+          try{
+            const cached = await apiRequest("catalog/folder", { query: { path: norm, force: force ? "1" : undefined } });
+            if (cached && cached.folder){
+              applyServerFolderRecord(cached.folder);
+              saveCatalogCache();
+              return rec;
+            }
+          }catch(e){ /* старый шлюз без catalog/folder — идём прямым путём ниже */ }
+        }
         const res = await listFolder(ROOT_URL, norm);
         const items = res.items || [];
         const dirs = items.filter(it => it && it.type === "dir").map(d => ({
@@ -2845,6 +2932,9 @@
           setCachedHref(folderFileKey(ROOT_URL, rec.descItem.path), descRaw.file);
         }
         rec.loaded = true;
+        rec.audioCount = rec.audios.length;
+        rec.dirCount = rec.dirs.length;
+        rec.summaryLoaded = true;
 
         // Регистрируем дочерние подпапки в карте
         dirs.forEach(d => {
@@ -2932,12 +3022,205 @@
       rec.descItem = cf.descItem || null;
       rec.descText = cf.descText || "";
       rec.descLoaded = !!cf.descLoaded;
-      rec.loaded = true;
+      // Старый формат кэша хранил только полностью загруженные папки (loaded не сохранялся).
+      rec.loaded = cf.loaded !== false;
+      rec.audioCount = (typeof cf.audioCount === "number") ? cf.audioCount : (rec.loaded ? rec.audios.length : null);
+      rec.dirCount = (typeof cf.dirCount === "number") ? cf.dirCount : (rec.loaded ? rec.dirs.length : null);
+      rec.descPreview = cf.descPreview || "";
+      rec.summaryLoaded = !!cf.summaryLoaded || rec.loaded;
       foldersByPath.set(p, rec);
     });
     catalogRootLoaded = true;
     saveCatalogCache();
     return true;
+  }
+
+  // ---------- Ленивая загрузка по уровням: применение ответов catalog/folder ----------
+  function getOrCreateFolderRecord(path, name){
+    const norm = normalizeDiskPath(path);
+    let rec = foldersByPath.get(norm);
+    if (!rec){
+      rec = createEmptyFolderRecord(norm, name);
+      foldersByPath.set(norm, rec);
+    } else if (name && (!rec.loaded && !rec.summaryLoaded)){
+      rec.name = name;
+    }
+    return rec;
+  }
+
+  // Полная запись папки с сервера (список глав, обложка, описание).
+  function applyServerFolderRecord(sf){
+    if (!sf || !sf.path) return null;
+    const rec = getOrCreateFolderRecord(sf.path, sf.name);
+    rec.name = sf.name || rec.name;
+    rec.parentPath = sf.parentPath || parentPath(rec.path);
+    rec.dirs = (sf.dirs || []).map(d => ({name: d.name, path: normalizeDiskPath(d.path)}));
+    rec.audios = (sf.audios || []).map(a => ({name: a.name, path: normalizeDiskPath(a.path), size: a.size, mime_type: a.mime_type}));
+    const prevCoverPath = rec.coverItem ? rec.coverItem.path : null;
+    rec.coverItem = sf.coverItem || null;
+    if (!rec.coverItem || (prevCoverPath && rec.coverItem.path !== prevCoverPath)) rec.coverUrl = null;
+    rec.descItem = sf.descItem || null;
+    rec.descText = sf.descText || "";
+    rec.descLoaded = sf.descLoaded !== false;
+    rec.descPreview = String(rec.descText || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    rec.loaded = true;
+    rec.error = null;
+    rec.audioCount = rec.audios.length;
+    rec.dirCount = rec.dirs.length;
+    rec.summaryLoaded = true;
+    rec.dirs.forEach(d => { getOrCreateFolderRecord(d.path, d.name); });
+    return rec;
+  }
+
+  // Краткая сводка дочерней папки: карточка информативна, содержимое не загружено.
+  // Никогда не «понижает» уже загруженную запись до сводки.
+  function applyServerFolderSummary(s){
+    if (!s || !s.path) return null;
+    const rec = getOrCreateFolderRecord(s.path, s.name);
+    if (rec.loaded) return rec;
+    rec.name = s.name || rec.name;
+    if (s.parentPath) rec.parentPath = s.parentPath;
+    if (s.pending){
+      // Сервер не успел дочитать папку в рамках бюджета — догрузим фоном.
+      return rec;
+    }
+    rec.audioCount = s.audioCount || 0;
+    rec.dirCount = s.dirCount || 0;
+    rec.coverItem = s.coverItem || null;
+    rec.descItem = s.descItem || null;
+    rec.descPreview = s.descPreview || "";
+    rec.summaryLoaded = true;
+    return rec;
+  }
+
+  function applyFolderPayload(res){
+    if (!res || !res.folder) return null;
+    const rec = applyServerFolderRecord(res.folder);
+    if (res.children){
+      Object.keys(res.children).forEach(p => applyServerFolderSummary(res.children[p]));
+    }
+    saveCatalogCache();
+    return rec;
+  }
+
+  // Ограничитель параллельных фоновых задач (обложки, предзагрузка, догрузка сводок).
+  function createConcurrencyLimiter(limit){
+    let active = 0;
+    const queue = [];
+    const pump = () => {
+      while (active < limit && queue.length){
+        const task = queue.shift();
+        active++;
+        Promise.resolve()
+          .then(task.fn)
+          .catch(() => {})
+          .finally(() => { active--; pump(); });
+      }
+    };
+    return {
+      run(fn){
+        return new Promise((resolve, reject) => {
+          queue.push({ fn: () => Promise.resolve().then(fn).then(resolve, reject) });
+          pump();
+        });
+      },
+      get pending(){ return active + queue.length; },
+    };
+  }
+  const backgroundFolderLimiter = createConcurrencyLimiter(3);
+
+  // Догрузка сводок, которые сервер не успел отдать (pending), — фоном и по очереди.
+  function completePendingChildren(children, myToken, force){
+    if (!children) return;
+    Object.keys(children).forEach(p => {
+      const s = children[p];
+      if (!s || !s.pending) return;
+      const rec = foldersByPath.get(normalizeDiskPath(p));
+      if (!force && rec && (rec.loaded || rec.summaryLoaded)) return;
+      backgroundFolderLimiter.run(async () => {
+        if (myToken !== scanToken) return;
+        try{
+          const r = await fetchFolderDetails(p, !!force);
+          if (r && r.coverItem) await ensureFolderCoverUrl(r, !!force);
+          if (r && r.descItem && !r.descLoaded) await ensureFolderDescription(r);
+          scheduleCatalogRender();
+        }catch(e){}
+      });
+    });
+  }
+
+  // Загрузка содержимого раздела (уровень 2 и глубже) — только когда он раскрыт.
+  function ensureSectionChildrenLoaded(secRec){
+    if (!secRec) return Promise.resolve();
+    if (secRec._childrenPromise) return secRec._childrenPromise;
+    const childrenKnown = secRec.loaded && (secRec.dirs || []).every(d => {
+      const r = foldersByPath.get(d.path);
+      return r && (r.loaded || r.summaryLoaded);
+    });
+    if (childrenKnown) return Promise.resolve();
+    // Не долбим Яндекс повторными попытками, если папка стабильно не читается.
+    if (secRec._childrenAttemptAt && Date.now() - secRec._childrenAttemptAt < 30000) return Promise.resolve();
+    secRec._childrenAttemptAt = Date.now();
+    secRec._childrenLoading = true;
+    secRec._childrenPromise = backgroundFolderLimiter.run(async () => {
+      try{
+        if (isCloudAuthenticated()){
+          try{
+            const res = await apiRequest("catalog/folder", { query: { path: secRec.path, children: "1" } });
+            if (res && res.folder){
+              applyFolderPayload(res);
+              completePendingChildren(res.children, scanToken);
+              return;
+            }
+          }catch(e){ /* совместимость со старым шлюзом — ниже прямой путь */ }
+        }
+        if (!secRec.loaded) await fetchFolderDetails(secRec.path, false);
+        const queue = (secRec.dirs || []).slice();
+        const workers = [];
+        const concurrency = Math.min(3, queue.length);
+        for (let i = 0; i < concurrency; i++){
+          workers.push((async () => {
+            while (queue.length){
+              const d = queue.shift();
+              const r = foldersByPath.get(d.path);
+              if (r && (r.loaded || r.summaryLoaded)) continue;
+              try{
+                const sub = await fetchFolderDetails(d.path, false);
+                if (sub.coverItem) await ensureFolderCoverUrl(sub, false);
+                if (sub.descItem && !sub.descLoaded) await ensureFolderDescription(sub);
+                scheduleCatalogRender();
+              }catch(e){}
+            }
+          })());
+        }
+        await Promise.all(workers);
+      }catch(e){
+      }finally{
+        secRec._childrenLoading = false;
+        secRec._childrenPromise = null;
+        scheduleCatalogRender();
+        hydrateVisibleCatalogAssets(scanToken);
+      }
+    });
+    return secRec._childrenPromise;
+  }
+
+  // Предзагрузка папки при наведении на карточку — клик по ней откроется мгновенно.
+  const prefetchInFlight = new Set();
+  function prefetchFolderRecord(path){
+    const norm = normalizeDiskPath(path || "/");
+    const rec = foldersByPath.get(norm);
+    if (rec && (rec.loaded || rec.loading || rec._promise)) return;
+    if (prefetchInFlight.size >= 3 || prefetchInFlight.has(norm)) return;
+    prefetchInFlight.add(norm);
+    backgroundFolderLimiter.run(async () => {
+      try{
+        const r = await fetchFolderDetails(norm, false);
+        if (r && r.coverItem) await ensureFolderCoverUrl(r, false);
+        scheduleCatalogRender();
+      }catch(e){}
+      finally{ prefetchInFlight.delete(norm); }
+    });
   }
 
   function scheduleCatalogRender(){
@@ -2948,7 +3231,10 @@
     }, 90);
   }
 
-  // Фоновый сканер папок с ограничением параллельных запросов
+  // ---------- Ленивая загрузка каталога по уровням ----------
+  // Вход в приложение: только корень + краткие сводки его дочерних папок (уровень 1).
+  // Вход в раздел: содержимое этого раздела (уровень 2). Открытие книги: её главы.
+  // Никакого фонового сканирования всего дерева — глубокие уровни читаются по требованию.
   let scanToken = 0;
   async function loadCatalog(force){
     if (isCloudMode() && !isCloudAuthenticated()) return;
@@ -2958,81 +3244,53 @@
       hrefCache.clear();
       try{ localStorage.removeItem(LS_CATALOG_CACHE); }catch(e){}
       catalogRootLoaded = false;
+      serverSearchState = { query: "", matches: [], ready: false };
     }
 
-    // 1. Сначала пробуем быстрый локальный кэш (если не force)
+    // 1. Мгновенный рендер из локального кэша + тихая фоновая актуализация корня.
     if (!force && !catalogRootLoaded){
       const cached = loadCatalogCache();
       if (cached && cached.folders && cached.folders["/"]){
         applyCatalogIndexDoc(cached);
         renderCatalog();
         hydrateVisibleCatalogAssets(myToken);
+        revalidateRootLevel(myToken);
         return;
       }
     }
 
-    // 2. В облачном режиме при первой загрузке пробуем готовый индекс с сервера (1 запрос)
-    if (!force && isCloudAuthenticated()){
-      setStatusBox(catalogStatus, '<span class="spinner" aria-hidden="true"></span><span>Загружаем каталог аудиокниг…</span>');
-      try{
-        const res = await apiRequest("catalog/index");
-        if (myToken !== scanToken) return;
-        if (res && res.cached && res.index && applyCatalogIndexDoc(res.index)){
-          setStatusBox(catalogStatus, "");
-          renderCatalog();
-          hydrateVisibleCatalogAssets(myToken);
-          return;
-        }
-      }catch(e){}
-    }
-
-    setStatusBox(catalogStatus, '<span class="spinner" aria-hidden="true"></span><span>Загружаем каталог аудиокниг с Яндекс Диска…</span>');
+    setStatusBox(catalogStatus, '<span class="spinner" aria-hidden="true"></span><span>Загружаем каталог аудиокниг…</span>');
     try{
+      // 2. Облачный режим: один запрос — корень и сводки его дочерних папок.
+      //    Ответ не растёт вместе с каталогом: только то, что видно на первом экране.
+      if (isCloudAuthenticated()){
+        try{
+          const res = await apiRequest("catalog/folder", { query: { path: "/", children: "1", force: force ? "1" : undefined } });
+          if (myToken !== scanToken) return;
+          if (res && res.folder){
+            applyFolderPayload(res);
+            catalogRootLoaded = true;
+            setStatusBox(catalogStatus, "");
+            renderCatalog();
+            hydrateVisibleCatalogAssets(myToken);
+            completePendingChildren(res.children, myToken);
+            return;
+          }
+        }catch(e){ /* старый шлюз без catalog/folder — прямой путь ниже */ }
+      }
+
+      // 3. Локальный режим / запасной путь: корень, затем фоном только его прямые
+      //    подпапки (нужны для карточек первого экрана). Глубже — по требованию.
       const rootRec = await fetchFolderDetails("/", force);
       if (myToken !== scanToken) return;
       catalogRootLoaded = true;
       setStatusBox(catalogStatus, "");
       renderCatalog();
 
-      // Собираем очередь дочерних папок на инспекцию (и их подпапок на глубину до 2 уровней)
-      const queue = rootRec.dirs.map(d => d.path);
-      const visited = new Set(["/"]);
-      const CONCURRENCY = 3;
-
-      async function worker(){
-        while (queue.length && myToken === scanToken){
-          const path = queue.shift();
-          if (visited.has(path)) continue;
-          visited.add(path);
-          try{
-            const rec = await fetchFolderDetails(path, force);
-            if (myToken !== scanToken) return;
-            // Если внутри есть подпапки (например, раздел/цикл -> тома/книги), добавляем их в очередь
-            const depth = path.split("/").filter(Boolean).length;
-            if (rec.dirs.length && depth < 3){
-              rec.dirs.forEach(sub => {
-                if (!visited.has(sub.path)) queue.push(sub.path);
-              });
-            }
-            // Подгружаем обложку и описание для книг (а также для папок, у которых они есть)
-            if (rec.coverItem) await ensureFolderCoverUrl(rec, false);
-            if (rec.descItem && !rec.descLoaded) await ensureFolderDescription(rec);
-            scheduleCatalogRender();
-          }catch(e){
-            scheduleCatalogRender();
-          }
-        }
-      }
-
-      const workers = [];
-      for (let i = 0; i < CONCURRENCY; i++) workers.push(worker());
-      await Promise.all(workers);
-
-      if (myToken !== scanToken) return;
       // Если в корне есть обложка/описание (редкий случай аудио прямо в корне)
-      if (rootRec.coverItem) await ensureFolderCoverUrl(rootRec, false);
-      if (rootRec.descItem && !rootRec.descLoaded) await ensureFolderDescription(rootRec);
-      renderCatalog();
+      if (rootRec.coverItem) ensureFolderCoverUrl(rootRec, false).then(() => scheduleCatalogRender());
+      if (rootRec.descItem && !rootRec.descLoaded) ensureFolderDescription(rootRec).then(() => scheduleCatalogRender());
+      prefetchRootChildren(rootRec, myToken, force);
     }catch(err){
       if (myToken !== scanToken) return;
       const msg = yandexErrorText(err);
@@ -3040,9 +3298,74 @@
     }
   }
 
+  // Фоновая предзагрузка только прямых подпапок корня (уровень 1 карточек),
+  // с ограничением параллельных запросов. Внуков и глубже не трогаем.
+  function prefetchRootChildren(rootRec, myToken, force){
+    const queue = (rootRec.dirs || []).slice();
+    const CONCURRENCY = 3;
+    async function worker(){
+      while (queue.length && myToken === scanToken){
+        const d = queue.shift();
+        const existing = foldersByPath.get(d.path);
+        if (existing && existing.loaded && !force) continue;
+        try{
+          const rec = await fetchFolderDetails(d.path, force);
+          if (myToken !== scanToken) return;
+          if (rec.coverItem) await ensureFolderCoverUrl(rec, false);
+          if (rec.descItem && !rec.descLoaded) await ensureFolderDescription(rec);
+          scheduleCatalogRender();
+        }catch(e){
+          scheduleCatalogRender();
+        }
+      }
+    }
+    const workers = [];
+    for (let i = 0; i < CONCURRENCY; i++) workers.push(worker());
+    return Promise.all(workers);
+  }
+
+  // stale-while-revalidate: каталог уже показан из кэша — тихо обновляем уровень 1.
+  async function revalidateRootLevel(myToken){
+    if (!isCloudAuthenticated()) return;
+    try{
+      const res = await apiRequest("catalog/folder", { query: { path: "/", children: "1" } });
+      if (myToken !== scanToken) return;
+      if (res && res.folder){
+        applyFolderPayload(res);
+        renderCatalog();
+        hydrateVisibleCatalogAssets(myToken);
+        completePendingChildren(res.children, myToken);
+      }
+    }catch(e){}
+  }
+
+  // Догружаем обложки только видимых карточек (корень, раскрытые разделы, открытая книга).
   async function hydrateVisibleCatalogAssets(myToken){
-    const list = Array.from(foldersByPath.values()).filter(f => f.path !== "/" && f.loaded);
-    const queue = list.slice();
+    const visible = [];
+    const seen = new Set();
+    const push = (rec) => {
+      if (rec && rec.path !== "/" && !seen.has(rec.path) && (rec.loaded || rec.summaryLoaded)){
+        seen.add(rec.path);
+        visible.push(rec);
+      }
+    };
+    const rootRec = foldersByPath.get("/");
+    const autoExpand = !!catalogSearchQuery || catalogStatusFilter !== "all";
+    if (rootRec){
+      (rootRec.dirs || []).forEach(d => {
+        const r = foldersByPath.get(d.path);
+        push(r);
+        if (r && (expandedSections.has(r.path) || autoExpand)){
+          (r.dirs || []).forEach(sd => push(foldersByPath.get(sd.path)));
+        }
+      });
+    }
+    if (activeBookPath){
+      const b = foldersByPath.get(activeBookPath);
+      push(b);
+      if (b) (b.dirs || []).forEach(d => push(foldersByPath.get(d.path)));
+    }
+    const queue = visible;
     const CONCURRENCY = 4;
     async function worker(){
       while (queue.length && myToken === scanToken){
@@ -3051,7 +3374,8 @@
           await ensureFolderCoverUrl(rec, false);
           scheduleCatalogRender();
         }
-        if (rec.descItem && !rec.descLoaded){
+        // Полные описания нужны только загруженным папкам; карточкам-сводкам хватает descPreview.
+        if (rec.loaded && rec.descItem && !rec.descLoaded){
           await ensureFolderDescription(rec);
           scheduleCatalogRender();
         }
@@ -3070,10 +3394,34 @@
 
   function renderContinueShelf(){
     const booksWithProgress = [];
+    const represented = new Set();
     foldersByPath.forEach(rec => {
       if (!rec.loaded) return;
       if (!isBookFolder(rec)) return; // книга — папка без подпапок с аудиофайлами
       const prog = getBookProgress(rec);
+      if (prog.status === "in_progress" && prog.lastUpdatedAt > 0){
+        booksWithProgress.push({ rec, prog });
+        represented.add(rec.path);
+      }
+    });
+    // Книги из истории прослушивания, чьи папки ещё не загружены (ленивая загрузка):
+    // полка «Продолжить» работает сразу, без сканирования каталога.
+    const tracksByBook = new Map();
+    const trackCountByBook = new Map();
+    Object.values(loadTracks()).forEach(tr => {
+      if (!tr || !tr.bookPath || represented.has(tr.bookPath)) return;
+      trackCountByBook.set(tr.bookPath, (trackCountByBook.get(tr.bookPath) || 0) + 1);
+      const prev = tracksByBook.get(tr.bookPath);
+      if (!prev || (tr.lastPlayedAt || 0) > (prev.lastPlayedAt || 0)) tracksByBook.set(tr.bookPath, tr);
+    });
+    tracksByBook.forEach((tr, bookPath) => {
+      const known = foldersByPath.get(bookPath);
+      if (known && known.loaded) return; // уже учтена выше (или не книга)
+      const rec = known || createEmptyFolderRecord(bookPath, tr.folderName || folderNameFromPath(bookPath));
+      if (!known) foldersByPath.set(bookPath, rec);
+      if (tr.folderName && !rec.loaded && !rec.summaryLoaded) rec.name = tr.folderName;
+      if (!rec.audioCount) rec.audioCount = Math.max(1, trackCountByBook.get(bookPath) || 1);
+      const prog = getBookProgressFromTracks(rec);
       if (prog.status === "in_progress" && prog.lastUpdatedAt > 0){
         booksWithProgress.push({ rec, prog });
       }
@@ -3145,6 +3493,12 @@
     });
   }
 
+  function matchesCatalogFilterNameOnly(rec){
+    if (!catalogSearchQuery) return true;
+    const q = normalizeSearchText(catalogSearchQuery).trim();
+    return normalizeSearchText(rec.name).includes(q);
+  }
+
   function matchesCatalogFilter(rec){
     if (catalogSearchQuery){
       // Поиск ведётся только по названию книги, заглавные и строчные буквы не различаются
@@ -3203,13 +3557,14 @@
     scrim.className = "cover-scrim";
     coverWrap.appendChild(scrim);
 
-    // Бейдж количества треков / подпапок
-    const audioCount = rec.audios ? rec.audios.length : 0;
-    const dirCount = rec.dirs ? rec.dirs.length : 0;
-    if (audioCount > 0 || dirCount > 0 || !rec.loaded){
+    // Бейдж количества треков / подпапок (для незагруженных папок — из серверной сводки)
+    const countsKnown = rec.loaded || rec.summaryLoaded;
+    const audioCount = rec.loaded ? (rec.audios ? rec.audios.length : 0) : (rec.audioCount || 0);
+    const dirCount = rec.loaded ? (rec.dirs ? rec.dirs.length : 0) : (rec.dirCount || 0);
+    if (audioCount > 0 || dirCount > 0 || !countsKnown){
       const badge = document.createElement("div");
       badge.className = "cover-badge-tr";
-      if (!rec.loaded){
+      if (!countsKnown){
         badge.textContent = "…";
       } else if (audioCount > 0 && dirCount > 0){
         badge.textContent = audioCount + " " + plural(audioCount, "файл", "файла", "файлов") + " · " + dirCount + " пап.";
@@ -3251,11 +3606,14 @@
 
     const desc = document.createElement("div");
     desc.className = "book-card-desc";
-    if (!rec.loaded || (rec.descItem && !rec.descLoaded)){
+    if (!countsKnown || (rec.loaded && rec.descItem && !rec.descLoaded)){
       desc.classList.add("loading-text");
       desc.textContent = "Загружаем описание…";
     } else if (rec.descText){
       desc.textContent = rec.descText.replace(/\s+/g, " ").trim();
+    } else if (rec.descPreview){
+      // Краткое описание из серверной сводки — полный текст догрузится при открытии книги.
+      desc.textContent = rec.descPreview;
     } else if (dirCount > 0 && audioCount === 0){
       desc.textContent = "Раздел · " + dirCount + " " + plural(dirCount, "подпапка", "подпапки", "подпапок");
     } else {
@@ -3264,7 +3622,7 @@
     body.appendChild(desc);
 
     // Если в папке книги есть и аудио, и подпапки — по умолчанию подпапки свёрнуты, разворачиваются по клику
-    if (dirCount > 0 && audioCount > 0){
+    if (rec.loaded && dirCount > 0 && audioCount > 0){
       const subWrap = document.createElement("div");
       subWrap.className = "book-card-sublinks";
       const subToggle = document.createElement("button");
@@ -3305,6 +3663,10 @@
     card.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " "){ e.preventDefault(); open(); }
     });
+    // Наведение/фокус на карточке — тихая предзагрузка папки, чтобы клик открывался мгновенно.
+    const prefetch = () => prefetchFolderRecord(rec.path);
+    card.addEventListener("pointerenter", prefetch);
+    card.addEventListener("focus", prefetch);
     return card;
   }
 
@@ -3320,11 +3682,14 @@
     // Разделяем корневые папки на:
     // 1) Разделы — папки, содержащие другие папки (по определению это не книги, например жанры/авторы/серии)
     // 2) Карточки книг — папки без подпапок (книга — папка с аудиофайлами; пустые/ещё загружающиеся показывают как раньше)
-    const sectionDirs = rootDirs.filter(r => r.loaded && (r.dirs || []).length > 0);
-    const directBookDirs = rootDirs.filter(r => !(r.loaded && (r.dirs || []).length > 0));
+    // Тип папки известен сразу из серверной сводки — без загрузки её содержимого.
+    const isSectionRecord = (r) => r.loaded ? (r.dirs || []).length > 0 : (r.summaryLoaded && (r.dirCount || 0) > 0);
+    const sectionDirs = rootDirs.filter(isSectionRecord);
+    const directBookDirs = rootDirs.filter(r => !isSectionRecord(r));
 
     catalogContent.innerHTML = "";
     let totalVisibleCards = 0;
+    const renderedPaths = new Set();
     const gridClass = "book-grid" + (catalogViewMode === "list" ? " list-mode" : "");
 
     // Если в корневом каталоге лежат аудиофайлы напрямую
@@ -3338,6 +3703,7 @@
         sec.appendChild(grid);
         catalogContent.appendChild(sec);
         totalVisibleCards++;
+        renderedPaths.add(rootRec.path);
       }
     }
 
@@ -3358,23 +3724,29 @@
         filtered.forEach(rec => {
           grid.appendChild(buildBookCard(rec));
           totalVisibleCards++;
+          renderedPaths.add(rec.path);
         });
         sec.appendChild(grid);
         catalogContent.appendChild(sec);
       }
     }
 
-    // 2. Разделы (папки с подпапками) — по умолчанию свёрнуты
+    // 2. Разделы (папки с подпапками) — по умолчанию свёрнуты.
+    // Содержимое раздела загружается только когда он раскрыт (уровень 2 по требованию).
     const autoExpand = !!catalogSearchQuery || catalogStatusFilter !== "all";
     sectionDirs.forEach(secRec => {
-      const subRecs = secRec.dirs.map(d => foldersByPath.get(d.path) || createEmptyFolderRecord(d.path, d.name));
+      const subRecs = (secRec.dirs || []).map(d => foldersByPath.get(d.path) || createEmptyFolderRecord(d.path, d.name));
       const secTitleMatch = catalogSearchQuery && normalizeSearchText(secRec.name).includes(normalizeSearchText(catalogSearchQuery).trim());
       const filteredSubs = secTitleMatch ? subRecs.filter(r => {
         if (catalogStatusFilter === "all") return true;
         return getBookProgress(r).status === catalogStatusFilter;
       }) : subRecs.filter(matchesCatalogFilter);
+      const declaredSubCount = secRec.loaded ? subRecs.length : (secRec.dirCount || 0);
 
-      if (!filteredSubs.length) return;
+      if (secRec.loaded && !filteredSubs.length) return;
+      // Раздел ещё не загружен: при активном поиске/фильтре показываем его только если
+      // совпало название; глубокие совпадения дадут глобальный поиск и история прослушивания.
+      if (!secRec.loaded && !secTitleMatch && (catalogSearchQuery || catalogStatusFilter !== "all")) return;
 
       const isCollapsed = !(expandedSections.has(secRec.path) || autoExpand);
       const sec = document.createElement("div");
@@ -3386,7 +3758,9 @@
       h3.textContent = "📁 " + secRec.name;
       const cnt = document.createElement("span");
       cnt.className = "section-count";
-      cnt.textContent = filteredSubs.length + " " + plural(filteredSubs.length, "подпапка", "подпапки", "подпапок");
+      const shownCount = secRec.loaded ? filteredSubs.length : declaredSubCount;
+      cnt.textContent = shownCount + " " + plural(shownCount, "подпапка", "подпапки", "подпапок") +
+        (secRec._childrenLoading ? " · загружаем…" : "");
 
       const acts = document.createElement("div");
       acts.className = "section-actions";
@@ -3431,18 +3805,93 @@
       sec.appendChild(head);
 
       if (!isCollapsed){
+        // Раскрытый раздел — загружаем его содержимое (один запрос в облачном режиме).
+        ensureSectionChildrenLoaded(secRec);
         const grid = document.createElement("div");
         grid.className = gridClass;
         filteredSubs.forEach(sub => {
           grid.appendChild(buildBookCard(sub));
           totalVisibleCards++;
+          renderedPaths.add(sub.path);
         });
+        if (!filteredSubs.length){
+          const ph = document.createElement("p");
+          ph.className = "empty";
+          ph.style.cssText = "margin:0; padding:14px 8px";
+          ph.innerHTML = '<span class="spinner" aria-hidden="true"></span> Загружаем содержимое раздела…';
+          grid.appendChild(ph);
+        }
         sec.appendChild(grid);
       } else {
-        totalVisibleCards += filteredSubs.length;
+        totalVisibleCards += secRec.loaded ? filteredSubs.length : declaredSubCount;
       }
       catalogContent.appendChild(sec);
     });
+
+    // 3. Результаты глобального поиска по всему каталогу (серверный мета-индекс):
+    // находит книги даже на ещё не загруженных уровнях.
+    if (catalogSearchQuery && serverSearchState.ready &&
+        serverSearchState.query === normalizeSearchText(catalogSearchQuery).trim() &&
+        serverSearchState.matches.length){
+      const extra = serverSearchState.matches
+        .map(m => foldersByPath.get(normalizeDiskPath(m.path)))
+        .filter(rec => rec && !renderedPaths.has(rec.path));
+      if (extra.length){
+        const sec = document.createElement("div");
+        sec.className = "catalog-section";
+        const head = document.createElement("div");
+        head.className = "section-head";
+        head.innerHTML = '<h3>🔎 Найдено в каталоге</h3><span class="section-count">' + extra.length + '</span>';
+        sec.appendChild(head);
+        const grid = document.createElement("div");
+        grid.className = gridClass;
+        extra.forEach(rec => {
+          grid.appendChild(buildBookCard(rec));
+          totalVisibleCards++;
+          renderedPaths.add(rec.path);
+        });
+        sec.appendChild(grid);
+        catalogContent.appendChild(sec);
+      }
+    }
+
+    // 4. Фильтр по статусу («В процессе»/«Прослушано») для ещё не загруженных книг:
+    // статус вычисляется из истории прослушивания, без чтения папок с Диска.
+    if (catalogStatusFilter !== "all"){
+      const byBook = new Map();
+      Object.values(loadTracks()).forEach(tr => {
+        if (!tr || !tr.bookPath || renderedPaths.has(tr.bookPath)) return;
+        byBook.set(tr.bookPath, (byBook.get(tr.bookPath) || 0) + 1);
+      });
+      const extra = [];
+      byBook.forEach((cnt, bookPath) => {
+        const known = foldersByPath.get(bookPath);
+        if (known && known.loaded) return;
+        const rec = known || createEmptyFolderRecord(bookPath);
+        if (!known) foldersByPath.set(bookPath, rec);
+        if (!rec.audioCount) rec.audioCount = cnt;
+        const prog = getBookProgressFromTracks(rec);
+        if (prog.status === catalogStatusFilter && matchesCatalogFilterNameOnly(rec)) extra.push(rec);
+      });
+      if (extra.length){
+        extra.sort((a, b) => normalizeSearchText(a.name).localeCompare(normalizeSearchText(b.name), "ru"));
+        const sec = document.createElement("div");
+        sec.className = "catalog-section";
+        const head = document.createElement("div");
+        head.className = "section-head";
+        head.innerHTML = '<h3>' + (catalogStatusFilter === "done" ? "✓ Прослушанные книги" : "▶ Книги в процессе") + '</h3><span class="section-count">' + extra.length + '</span>';
+        sec.appendChild(head);
+        const grid = document.createElement("div");
+        grid.className = gridClass;
+        extra.forEach(rec => {
+          grid.appendChild(buildBookCard(rec));
+          totalVisibleCards++;
+          renderedPaths.add(rec.path);
+        });
+        sec.appendChild(grid);
+        catalogContent.appendChild(sec);
+      }
+    }
 
     if (totalVisibleCards === 0){
       const empty = document.createElement("section");
@@ -3490,7 +3939,42 @@
     } else {
       toast("Обновляем содержимое папки «" + (rec.name || folderNameFromPath(norm)) + "»…");
     }
+    const finishRefresh = (r) => {
+      if (currentFolder && currentFolder.currentPath === norm){
+        currentFolder.folderName = r.name || currentFolder.folderName;
+        currentFolder.items = r.audios.map(a => Object.assign({}, a, { type: "file" }));
+        persistFolder();
+        renderPlaylist();
+      }
+      if (activeView === "book" && activeBookPath === norm){
+        setStatusBox(bookStatus, "");
+        renderBookDetailContent(r);
+      } else if (activeView === "catalog"){
+        renderCatalog();
+      }
+      toast("Содержимое папки обновлено");
+    };
+
     try{
+      // Облачный режим: один запрос принудительно перечитывает папку и сводки её
+      // дочерних папок на сервере — вместо десятков клиентских обращений к Яндексу.
+      if (isCloudAuthenticated()){
+        try{
+          const res = await apiRequest("catalog/folder", { query: { path: norm, children: "1", force: "1" }, timeoutMs: 60000 });
+          if (res && res.folder){
+            rec = applyFolderPayload(res);
+            const assetTasks = [];
+            if (rec.coverItem) assetTasks.push(ensureFolderCoverUrl(rec, true));
+            if (rec.descItem && !rec.descLoaded) assetTasks.push(ensureFolderDescription(rec));
+            await Promise.all(assetTasks);
+            completePendingChildren(res.children, scanToken, true);
+            hydrateVisibleCatalogAssets(scanToken);
+            finishRefresh(rec);
+            return rec;
+          }
+        }catch(e){ /* старый шлюз — прямой путь ниже */ }
+      }
+
       rec = await fetchFolderDetails(norm, true);
       const assetTasks = [];
       if (rec.coverItem) assetTasks.push(ensureFolderCoverUrl(rec, true));
@@ -3516,19 +4000,7 @@
         await Promise.all(workers);
       }
 
-      if (currentFolder && currentFolder.currentPath === norm){
-        currentFolder.folderName = rec.name || currentFolder.folderName;
-        currentFolder.items = rec.audios.map(a => Object.assign({}, a, { type: "file" }));
-        persistFolder();
-        renderPlaylist();
-      }
-      if (activeView === "book" && activeBookPath === norm){
-        setStatusBox(bookStatus, "");
-        renderBookDetailContent(rec);
-      } else if (activeView === "catalog"){
-        renderCatalog();
-      }
-      toast("Содержимое папки обновлено");
+      finishRefresh(rec);
       return rec;
     }catch(err){
       if (activeView === "book" && activeBookPath === norm){
@@ -3586,20 +4058,13 @@
     }
     if (tasks.length) await Promise.all(tasks);
 
-    // Если в книге есть подпапки, в фоне подгрузим их обложки
+    // Если в книге есть подпапки, догружаем их уровень параллельно (в облачном
+    // режиме — один запрос со сводками), а не последовательно по одной папке.
     if (rec.dirs && rec.dirs.length){
-      for (const d of rec.dirs){
-        if (activeView !== "book" || activeBookPath !== norm) break;
-        const sub = foldersByPath.get(d.path);
-        if (!sub || !sub.loaded){
-          try{
-            const loadedSub = await fetchFolderDetails(d.path, false);
-            if (loadedSub.coverItem) await ensureFolderCoverUrl(loadedSub, false);
-            if (loadedSub.descItem && !loadedSub.descLoaded) await ensureFolderDescription(loadedSub);
-            if (activeView === "book" && activeBookPath === norm) renderBookSubfolders(rec);
-          }catch(e){}
-        }
-      }
+      await ensureSectionChildrenLoaded(rec);
+      if (activeView !== "book" || activeBookPath !== norm) return;
+      renderBookSubfolders(rec);
+      hydrateVisibleCatalogAssets(scanToken);
     }
   }
 
@@ -5400,15 +5865,46 @@ function resumePendingAdvance(){
   });
   playerBackToCatalogBtn.addEventListener("click", () => navigateTo("catalog"));
 
+  // Глобальный поиск по всему каталогу через лёгкий серверный мета-индекс.
+  // Локальные (уже загруженные) папки ищутся мгновенно, серверные результаты
+  // доезжают с дебаунсом и дополняют выдачу на ещё не загруженных уровнях.
+  function scheduleServerCatalogSearch(){
+    if (catalogSearchServerTimer) clearTimeout(catalogSearchServerTimer);
+    catalogSearchServerTimer = null;
+    const q = normalizeSearchText(catalogSearchQuery).trim();
+    if (!isCloudAuthenticated() || q.length < 2){
+      serverSearchState = { query: "", matches: [], ready: false };
+      return;
+    }
+    catalogSearchServerTimer = setTimeout(() => {
+      catalogSearchServerTimer = null;
+      runServerCatalogSearch(q);
+    }, 350);
+  }
+  async function runServerCatalogSearch(q){
+    try{
+      const res = await apiRequest("catalog/search", { query: { q } });
+      if (normalizeSearchText(catalogSearchQuery).trim() !== q) return; // запрос устарел
+      const matches = (res && res.matches) || [];
+      matches.forEach(m => applyServerFolderSummary(m));
+      serverSearchState = { query: q, matches, ready: true };
+      if (matches.length) saveCatalogCache();
+      if (activeView === "catalog") renderCatalog();
+      hydrateVisibleCatalogAssets(scanToken);
+    }catch(e){ /* поиск по загруженным папкам продолжает работать */ }
+  }
+
   catalogSearch.addEventListener("input", () => {
     catalogSearchQuery = catalogSearch.value.trim();
     catalogSearchClear.classList.toggle("hidden", !catalogSearchQuery);
     renderCatalog();
+    scheduleServerCatalogSearch();
   });
   catalogSearchClear.addEventListener("click", () => {
     catalogSearchQuery = "";
     catalogSearch.value = "";
     catalogSearchClear.classList.add("hidden");
+    serverSearchState = { query: "", matches: [], ready: false };
     catalogSearch.focus();
     renderCatalog();
   });
@@ -5502,6 +5998,8 @@ function resumePendingAdvance(){
     catalogRootLoaded = false;
     activeBookPath = null;
     adminLoadedData = null;
+    serverSearchState = { query: "", matches: [], ready: false };
+    if (catalogSearchServerTimer){ clearTimeout(catalogSearchServerTimer); catalogSearchServerTimer = null; }
     updatePlayerDoneButton();
     updateMini();
     updateHeaderNowPlaying();
@@ -5786,8 +6284,8 @@ function resumePendingAdvance(){
 
     const cacheInfo = (statsRes && statsRes.cacheInfo) || (statusRes && statusRes.cacheInfo) || {};
     adminCacheMeta.textContent = cacheInfo.exists
-      ? ("Индекс каталога: " + formatDate(cacheInfo.generatedAt) + " · " + cacheInfo.bookCount + " книг · " + cacheInfo.audioCount + " аудиофайлов")
-      : "Кэш каталога ещё не собран — нажмите «Пересобрать кэш», чтобы каталог открывался мгновенно у всех пользователей.";
+      ? ("Кэш каталога: " + formatDate(cacheInfo.generatedAt) + " · " + (cacheInfo.folderCount || 0) + " папок · " + cacheInfo.bookCount + " книг · " + cacheInfo.audioCount + " аудиофайлов. Папки кэшируются по отдельности и отдаются по уровням — каталог открывается быстро при любом размере.")
+      : "Кэш каталога ещё не собран — нажмите «Пересобрать кэш». Пересборка идёт порциями и не упирается в таймаут функции даже для большого каталога.";
 
     // KPI
     const totals = (statsRes && statsRes.totals) || { totalUsers: 0, blockedUsers: 0, activeLast7d: 0, totalCompletedFiles: 0, totalListenedHours: 0 };
@@ -6010,12 +6508,30 @@ function resumePendingAdvance(){
   });
   adminRebuildCacheBtn.addEventListener("click", async () => {
     adminRebuildCacheBtn.disabled = true;
-    setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог и пересобираем кэш в app:/cache/catalog-index.json…</span>');
+    setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог и пересобираем кэш по папкам…</span>');
     try{
-      const res = await apiRequest("admin/cache-rebuild", { method: "POST", timeoutMs: 90000 });
-      if (res && res.index) applyCatalogIndexDoc(res.index);
-      toast("Кэш каталога успешно обновлён");
-      loadAdminDashboard();
+      // Большой каталог не успевает за один вызов функции (таймаут 60 с), поэтому
+      // пересборка идёт порциями: сервер сохраняет очередь, клиент продолжает сам.
+      let reset = true;
+      let res = null;
+      let guard = 0;
+      do{
+        res = await apiRequest("admin/cache-rebuild", { method: "POST", body: { reset }, timeoutMs: 90000 });
+        reset = false;
+        guard++;
+        if (res && res.done === false){
+          setStatusBox(adminStatus, '<span class="spinner" aria-hidden="true"></span><span>Сканируем каталог… обработано папок: ' +
+            (res.processedTotal || 0) + ', осталось: ' + (res.remaining || 0) + '</span>');
+        }
+      }while (res && res.done === false && guard < 200);
+      if (res && res.done === false){
+        setStatusBox(adminStatus, "<span>⚠</span><span>Пересборка не завершена — нажмите кнопку ещё раз, она продолжится с того же места.</span>", "error");
+      } else {
+        toast("Кэш каталога успешно обновлён");
+        // Обновляем уровень 1 у админа; остальные уровни подтянутся по требованию.
+        loadCatalog(true);
+        loadAdminDashboard();
+      }
     }catch(err){
       setStatusBox(adminStatus, "<span>⚠</span><span>" + escapeHtml(err.message || "Ошибка сборки кэша") + "</span>", "error");
     }finally{
