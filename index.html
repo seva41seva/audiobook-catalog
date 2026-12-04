@@ -4222,6 +4222,7 @@
 
   function renderBookSubfolders(rec){
     const dirs = rec.dirs || [];
+    folderViewToggle.classList.toggle("hidden", !dirs.length || hasOwnAudioFiles(rec));
     if (!dirs.length){
       bookSubfoldersCard.classList.add("hidden");
       bookSubfoldersGrid.innerHTML = "";
