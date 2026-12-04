@@ -988,17 +988,6 @@
           <input type="search" id="catalogSearch" placeholder="Поиск по названию книги…" autocomplete="off" spellcheck="false" aria-label="Поиск по названию книги">
           <button type="button" class="search-clear hidden" id="catalogSearchClear" aria-label="Очистить поиск">✕</button>
         </div>
-        <div class="view-toggle" role="group" aria-label="Вид каталога">
-          <button type="button" id="viewGridBtn" class="active" title="Сетка обложек">
-            <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z"/></svg>
-            Сетка
-          </button>
-          <button type="button" id="viewListBtn" title="Список">
-            <svg viewBox="0 0 24 24"><path d="M3 5h18v2H3V5zm0 6h18v2H3v-2zm0 6h18v2H3v-2z"/></svg>
-            Список
-          </button>
-        </div>
-        <button class="btn btn-sm" type="button" id="catalogRefreshBtn" title="Обновить список с Яндекс Диска">↻ Обновить</button>
       </div>
       <div class="toolbar-filters" id="catalogFilters">
         <button type="button" class="chip active" data-status-filter="all">Все</button>
@@ -1032,6 +1021,10 @@
           <div class="book-tag hidden" id="bookParentTag"></div>
           <h2 id="bookTitle">—</h2>
           <div class="book-meta-pills" id="bookMetaPills"></div>
+          <div class="view-toggle hidden" id="folderViewToggle" role="group" aria-label="Вид папки">
+            <button type="button" id="folderGridBtn" class="active" title="Сетка обложек">Сетка</button>
+            <button type="button" id="folderListBtn" title="Список">Список</button>
+          </div>
           <div class="book-actions">
             <button class="btn btn-primary btn-lg hidden" type="button" id="bookListenBtn">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
@@ -1579,9 +1572,9 @@
   const continueShelfClearBtn = $("#continueShelfClearBtn");
   const catalogSearch = $("#catalogSearch");
   const catalogSearchClear = $("#catalogSearchClear");
-  const viewGridBtn = $("#viewGridBtn");
-  const viewListBtn = $("#viewListBtn");
-  const catalogRefreshBtn = $("#catalogRefreshBtn");
+  const folderGridBtn = $("#folderGridBtn");
+  const folderListBtn = $("#folderListBtn");
+  const folderViewToggle = $("#folderViewToggle");
   const catalogFilters = $("#catalogFilters");
   const catalogStatus = $("#catalogStatus");
   const catalogContent = $("#catalogContent");
@@ -3430,8 +3423,7 @@
 
   // ---------- КАТАЛОГ: рендер ----------
   function updateViewToggleUI(){
-    viewGridBtn.classList.toggle("active", catalogViewMode === "grid");
-    viewListBtn.classList.toggle("active", catalogViewMode === "list");
+  
   }
 
   function renderContinueShelf(){
@@ -3790,12 +3782,12 @@
       // совпало название; глубокие совпадения дадут глобальный поиск и история прослушивания.
       if (!secRec.loaded && !secTitleMatch && (catalogSearchQuery || catalogStatusFilter !== "all")) return;
 
-      const isCollapsed = !(expandedSections.has(secRec.path) || autoExpand);
+      const isCollapsed = true;
       const sec = document.createElement("div");
       sec.className = "catalog-section" + (isCollapsed ? " collapsed" : "");
 
       const head = document.createElement("div");
-      head.className = "section-head collapsible";
+      head.className = "section-head";
       const h3 = document.createElement("h3");
       h3.textContent = "📁 " + secRec.name;
       const cnt = document.createElement("span");
@@ -3804,46 +3796,10 @@
       cnt.textContent = shownCount + " " + plural(shownCount, "подпапка", "подпапки", "подпапок") +
         (secRec._childrenLoading ? " · загружаем…" : "");
 
-      const acts = document.createElement("div");
-      acts.className = "section-actions";
-      const refreshSecBtn = document.createElement("button");
-      refreshSecBtn.type = "button";
-      refreshSecBtn.className = "btn btn-sm btn-ghost";
-      refreshSecBtn.textContent = "↻ Обновить";
-      refreshSecBtn.title = "Обновить содержимое папки «" + secRec.name + "»";
-      refreshSecBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        refreshFolderContents(secRec.path);
-      });
-      acts.appendChild(refreshSecBtn);
-      if (secRec.coverItem || secRec.descItem || (secRec.audios || []).length > 0){
-        const openSecBtn = document.createElement("button");
-        openSecBtn.type = "button";
-        openSecBtn.className = "btn btn-sm btn-ghost";
-        openSecBtn.textContent = "О разделе";
-        openSecBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          navigateTo("book", { path: secRec.path });
-        });
-        acts.appendChild(openSecBtn);
-      }
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "btn btn-sm";
-      toggleBtn.textContent = isCollapsed ? "Развернуть ▾" : "Свернуть ▴";
-      const toggleSection = (e) => {
-        if (e) e.stopPropagation();
-        if (expandedSections.has(secRec.path)) expandedSections.delete(secRec.path);
-        else expandedSections.add(secRec.path);
-        renderCatalog();
-      };
-      toggleBtn.addEventListener("click", toggleSection);
-      head.addEventListener("click", toggleSection);
+      head.addEventListener("click", () => navigateTo("book", { path: secRec.path }));
 
-      acts.appendChild(toggleBtn);
       head.appendChild(h3);
       head.appendChild(cnt);
-      head.appendChild(acts);
       sec.appendChild(head);
 
       if (!isCollapsed){
@@ -4274,6 +4230,10 @@
     bookSubfoldersCard.classList.remove("hidden");
     bookSubfoldersCount.textContent = dirs.length + " " + plural(dirs.length, "подпапка", "подпапки", "подпапок");
     bookSubfoldersGrid.innerHTML = "";
+    bookSubfoldersGrid.className = "book-grid" + (catalogViewMode === "list" ? " list-mode" : "");
+    folderViewToggle.classList.toggle("hidden", !!hasOwnAudioFiles(rec));
+    folderGridBtn.classList.toggle("active", catalogViewMode === "grid");
+    folderListBtn.classList.toggle("active", catalogViewMode === "list");
     dirs.forEach(d => {
       const subRec = foldersByPath.get(d.path) || createEmptyFolderRecord(d.path, d.name);
       bookSubfoldersGrid.appendChild(buildBookCard(subRec));
@@ -5953,18 +5913,14 @@ function resumePendingAdvance(){
     catalogSearch.focus();
     renderCatalog();
   });
-  viewGridBtn.addEventListener("click", () => {
-    catalogViewMode = "grid";
-    settings.viewMode = "grid"; saveSettings(settings);
-    updateViewToggleUI();
-    renderCatalog();
-  });
-  viewListBtn.addEventListener("click", () => {
-    catalogViewMode = "list";
-    settings.viewMode = "list"; saveSettings(settings);
-    updateViewToggleUI();
-    renderCatalog();
-  });
+  folderGridBtn.addEventListener("click", () => setCatalogViewMode("grid"));
+  folderListBtn.addEventListener("click", () => setCatalogViewMode("list"));
+  function setCatalogViewMode(mode){
+    catalogViewMode = mode; settings.viewMode = mode; saveSettings(settings);
+    folderGridBtn.classList.toggle("active", mode === "grid");
+    folderListBtn.classList.toggle("active", mode === "list");
+    renderBookSubfolders(foldersByPath.get(activeBookPath));
+  }
   $$("[data-status-filter]", catalogFilters).forEach(btn => {
     btn.addEventListener("click", () => {
       catalogStatusFilter = btn.getAttribute("data-status-filter") || "all";
@@ -5972,11 +5928,6 @@ function resumePendingAdvance(){
       renderCatalog();
     });
   });
-  catalogRefreshBtn.addEventListener("click", () => {
-    toast("Обновляем каталог…");
-    loadCatalog(true);
-  });
-
   folderRefreshBtn.addEventListener("click", async () => {
     if (!currentFolder) return;
     setStatusBox(folderStatus, '<span class="spinner" aria-hidden="true"></span><span>Обновляем список файлов…</span>');
