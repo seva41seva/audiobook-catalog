@@ -1009,6 +1009,7 @@
         <span class="section-count" id="favoritesShelfCount"></span>
       </div>
       <div class="book-grid" id="favoritesShelfGrid"></div>
+      <p class="empty hidden" id="favoritesShelfWarning" role="status"></p>
     </section>
 
     <!-- Панель поиска и фильтров каталога -->
@@ -1618,6 +1619,7 @@
   const favoritesShelf = $("#favoritesShelf");
   const favoritesShelfGrid = $("#favoritesShelfGrid");
   const favoritesShelfCount = $("#favoritesShelfCount");
+  const favoritesShelfWarning = $("#favoritesShelfWarning");
   const catalogSearch = $("#catalogSearch");
   const catalogSearchClear = $("#catalogSearchClear");
   const folderGridBtn = $("#folderGridBtn");
@@ -1736,6 +1738,10 @@
   let activeInviteForReg = null;
   let pendingSetupRefreshToken = null; // показывается один раз в админке при первой настройке
   let progressDirty = false;
+  // Поддерживает ли облачная функция избранное (null — ещё неизвестно).
+  // Старая версия функции не хранит favorites, и об этом нужно честно сказать в интерфейсе,
+  // иначе «избранное» молча остаётся только на этом устройстве.
+  let cloudFavoritesSupported = null;
   let syncTimerId = null;
   let syncInFlight = false;
   let lastCloudSyncAt = 0;
@@ -2066,8 +2072,12 @@
     };
   }
 
-  function applyCloudProgress(remoteProgress){
+  function applyCloudProgress(remoteProgress, remoteFeatures){
     if (!remoteProgress || typeof remoteProgress !== "object" || !currentUser) return;
+    // Определяем, умеет ли облачная функция хранить избранное: новая версия
+    // возвращает features:["favorites"] и всегда отдаёт поле favorites (даже пустое).
+    if (Array.isArray(remoteFeatures)) cloudFavoritesSupported = remoteFeatures.includes("favorites");
+    else cloudFavoritesSupported = Object.prototype.hasOwnProperty.call(remoteProgress, "favorites");
     const historyClearedAt = Math.max(
       getHistoryClearedAt(),
       Number(remoteProgress.historyClearedAt || 0),
@@ -2204,7 +2214,7 @@
       });
       progressDirty = false;
       if (res && res.progress){
-        applyCloudProgress(res.progress);
+        applyCloudProgress(res.progress, res.features);
       } else {
         lastCloudSyncAt = Date.now();
         setSyncIndicator("ok");
@@ -3692,6 +3702,17 @@
     if (!favoritesShelf || !favoritesShelfGrid) return;
     const favs = loadFavorites();
     const entries = Object.values(favs).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+
+    // Честное предупреждение: облачная функция ещё не обновлена и не умеет хранить избранное.
+    // Без него список молча живёт только на этом устройстве.
+    if (favoritesShelfWarning){
+      const warn = isCloudAuthenticated() && cloudFavoritesSupported === false;
+      favoritesShelfWarning.classList.toggle("hidden", !warn);
+      favoritesShelfWarning.textContent = warn
+        ? "Избранное пока хранится только на этом устройстве: облачная функция в Yandex Cloud не обновлена. Обновите cloud-function/index.js в функции — и список начнёт синхронизироваться между устройствами."
+        : "";
+    }
+
     if (!entries.length){
       favoritesShelf.classList.add("hidden");
       favoritesShelfGrid.innerHTML = "";
@@ -6303,7 +6324,7 @@ function resumePendingAdvance(){
     saveSessionToStorage(res.sessionToken, res.user);
     applySettingsToUI();
     if (res.progress){
-      applyCloudProgress(res.progress);
+      applyCloudProgress(res.progress, res.features);
     }
     renderHistory();
     updateHeaderAuthUI();
@@ -6669,11 +6690,22 @@ function resumePendingAdvance(){
 
     // ★ Избранное (раскрывающийся список, по аналогии с «Прослушанные книги»):
     // название книги + звёздочка + число пользователей, у которых книга в избранном.
+    // Облачная функция старой версии не отдаёт статистику избранного вовсе — это не «пусто»,
+    // а «функция не обновлена»: говорим об этом прямо, иначе выглядит как поломка.
+    const favStatsSupported = !!(statsRes && (
+      Object.prototype.hasOwnProperty.call(statsRes, "favoriteStats") ||
+      Object.prototype.hasOwnProperty.call(statsRes, "favoritesStats") ||
+      Object.prototype.hasOwnProperty.call(statsRes, "favoriteBooks") ||
+      Object.prototype.hasOwnProperty.call(statsRes, "favorites") ||
+      (Array.isArray(statsRes.features) && statsRes.features.includes("favorites"))
+    ));
     const fStats = (statsRes && (statsRes.favoriteStats || statsRes.favoritesStats || statsRes.favoriteBooks || statsRes.favorites)) || [];
     if (adminFavoriteStatsCount) adminFavoriteStatsCount.textContent = fStats.length ? (fStats.length + " " + plural(fStats.length, "книга", "книги", "книг")) : "";
     if (adminFavoriteStatsList){
       adminFavoriteStatsList.innerHTML = "";
-      if (!fStats.length){
+      if (!favStatsSupported){
+        adminFavoriteStatsList.innerHTML = '<p class="empty">⚠ Облачная функция в Yandex Cloud не обновлена: статистика избранного появится после выкладки нового <b>cloud-function/index.js</b>. Избранное пользователей пока хранится только на их устройствах.</p>';
+      } else if (!fStats.length){
         adminFavoriteStatsList.innerHTML = '<p class="empty">Пока никто не добавил книги в избранное.</p>';
       } else {
         fStats.slice(0, 100).forEach(b => {
@@ -7154,7 +7186,7 @@ function resumePendingAdvance(){
           updateHeaderAuthUI();
         }
         if (me && me.progress){
-          applyCloudProgress(me.progress);
+          applyCloudProgress(me.progress, me.features);
           if (activeView === "catalog") renderCatalog();
           else if (activeView === "book" && activeBookPath){
             const rec = foldersByPath.get(activeBookPath);

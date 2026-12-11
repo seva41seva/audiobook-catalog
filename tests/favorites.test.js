@@ -228,6 +228,39 @@ test("favorites: server merge keeps per-book add/remove and ignores history clea
   assert.ok(merged.favorites["/Книга 3"], "history clearing keeps favorites");
 });
 
+test("favorites: old cloud function (not deployed) is detected and reported in UI, data kept locally", () => {
+  // Ветка с сайтом обновляется коммитом, а функцию в Yandex Cloud нужно выкладывать вручную.
+  // Пока это не сделано, избранное должно работать локально и честно предупреждать об этом.
+  const { T } = buildDomHarness(HTML, { apiBaseUrlOverride: "https://functions.yandexcloud.net/testfunc" });
+  T.setUserForTest({ id: "u_old", name: "Админ", role: "admin" }, "tok_old");
+  T.toggleFavorite("/Книга А", "Книга А");
+
+  // Ответ СТАРОЙ функции: ни favorites, ни features
+  T.applyCloudProgress({ version: 2, userId: "u_old", tracks: {}, bookmarks: {}, bookmarksMeta: {}, settings: {} });
+  assert.equal(T.isFavoriteBook("/Книга А"), true, "favorites are not lost when the server is old");
+  assert.equal(T.getState().cloudFavoritesSupported, false, "old function detected");
+
+  T.renderCatalog();
+  assert.equal(T.dom.favoritesShelfWarning.classList.contains("hidden"), false, "shelf warns that sync is unavailable");
+  assert.ok(String(T.dom.favoritesShelfWarning.textContent).includes("только на этом устройстве"));
+
+  T.renderAdminDashboard(null, { config: {}, totals: {}, users: [], bookStats: [] });
+  assert.ok(String(T.dom.adminFavoriteStatsList.innerHTML).includes("не обновлена"), "admin explains the function is not updated");
+
+  // Ответ НОВОЙ функции: features:["favorites"]
+  T.applyCloudProgress(
+    { version: 2, userId: "u_old", favorites: {}, favoritesMeta: {}, tracks: {}, bookmarks: {}, bookmarksMeta: {}, settings: {} },
+    ["favorites"]
+  );
+  assert.equal(T.getState().cloudFavoritesSupported, true);
+  T.renderCatalog({ reload: true });
+  assert.equal(T.dom.favoritesShelfWarning.classList.contains("hidden"), true, "warning disappears after the function is updated");
+
+  T.renderAdminDashboard(null, { config: {}, totals: {}, users: [], bookStats: [], features: ["favorites"], favoriteStats: [] });
+  assert.equal(String(T.dom.adminFavoriteStatsList.innerHTML).includes("не обновлена"), false);
+  assert.ok(String(T.dom.adminFavoriteStatsList.innerHTML).includes("Пока никто не добавил"));
+});
+
 // --- Сквозной тест шлюза: sync избранного -> admin/stats «★ Избранное» ---
 function createMockPlatform() {
   const appFiles = new Map();
@@ -397,6 +430,9 @@ test("favorites: gateway sync -> admin stats aggregates ★ counts across users"
     assert.equal(stats.statusCode, 200);
     const favStats = stats.data.favoriteStats || stats.data.favoritesStats || stats.data.favoriteBooks;
     assert.ok(Array.isArray(favStats), "admin stats carries favoriteStats");
+    // Маркер возможностей: по нему клиент понимает, что функция обновлена.
+    assert.ok(Array.isArray(stats.data.features) && stats.data.features.includes("favorites"), "admin stats advertises favorites feature");
+    assert.ok(Array.isArray(s1.data.features) && s1.data.features.includes("favorites"), "progress/sync advertises favorites feature");
     assert.equal(favStats.length, 1);
     assert.equal(favStats[0].bookName, "Книга 1");
     assert.equal(favStats[0].favoriteUsers, 2);
