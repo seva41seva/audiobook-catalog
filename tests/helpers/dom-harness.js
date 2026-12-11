@@ -156,7 +156,7 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
       setCatalogSearchQueryForTest(q){ catalogSearchQuery = q; },
       setUserForTest(u, tok){ currentUser = u; currentSessionToken = tok || null; },
       setCurrentTrackForTest(url, bookPath){ currentUrl = url; currentHref = "https://dl.test/a.mp3"; currentBookPath = bookPath; },
-      getState(){ return { activeView, currentUser, currentSessionToken, ROOT_URL, currentUrl, currentBookPath, activeBookPath }; },
+      getState(){ return { activeView, currentUser, currentSessionToken, ROOT_URL, currentUrl, currentBookPath, activeBookPath, cloudFavoritesSupported }; },
       dom: {
         headerAdminBtn: $("#headerAdminBtn"),
         headerUserBtn: $("#headerUserBtn"),
@@ -183,6 +183,7 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
         favoritesShelf: $("#favoritesShelf"),
         favoritesShelfGrid: $("#favoritesShelfGrid"),
         favoritesShelfCount: $("#favoritesShelfCount"),
+        favoritesShelfWarning: $("#favoritesShelfWarning"),
         bookSubfoldersGrid: $("#bookSubfoldersGrid"),
         bookSubfoldersCard: $("#bookSubfoldersCard"),
         adminBookStatsToggle: $("#adminBookStatsToggle"),

@@ -27,6 +27,9 @@ const YANDEX_OAUTH_TOKEN_URL = "https://oauth.yandex.ru/token";
 const YANDEX_LOGIN_INFO_URL = "https://login.yandex.ru/info?format=json";
 
 const APP_SUBFOLDERS = ["users", "progress", "cache", "stats"];
+// Возможности этой версии функции. Клиент по ним понимает, обновлена ли функция в облаке
+// (например, избранное требует новой версии — без неё список живёт только на устройстве).
+const FEATURES = ["favorites"];
 const USER_SESSION_TTL_SEC = 90 * 24 * 3600;
 const ADMIN_SESSION_TTL_SEC = 30 * 24 * 3600;
 const MAX_PIN_ATTEMPTS = 5;
@@ -1321,6 +1324,8 @@ async function buildAdminUsersAndStats(overrideToken = null) {
       catalogPublicUrl: config?.catalogPublicUrl || getCatalogPublicUrl(),
       adminLogin: config?.adminLogin || "",
     },
+    // Явный маркер возможностей: клиент отличает «функция не обновлена» от «избранного пока нет».
+    features: FEATURES,
     users: usersOut,
     bookStats: summary.bookStats,
     favoriteStats: summary.favoriteStats,
@@ -1607,7 +1612,7 @@ async function handleAction(action, method, query, body, headers) {
   if (action === "progress/get" && method === "GET") {
     const { payload } = await requireAuth(headers, false);
     const progress = (await diskReadJson(`app:/progress/${payload.sub}.json`, null)) || createEmptyProgress(payload.sub);
-    return { ok: true, progress };
+    return { ok: true, features: FEATURES, progress };
   }
 
   if (action === "progress/sync" && method === "POST") {
@@ -1620,7 +1625,7 @@ async function handleAction(action, method, query, body, headers) {
       user.lastSeenAt = Date.now();
       diskWriteJson(`app:/users/${payload.nameHash}.json`, user).catch(() => {});
     }
-    return { ok: true, progress: merged };
+    return { ok: true, features: FEATURES, progress: merged };
   }
 
   // 8. Каталог и прокси публичного Яндекс Диска (для авторизованных)
