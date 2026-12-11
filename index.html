@@ -175,6 +175,28 @@
   }
   .shelf-play svg{width:18px; height:18px; fill:currentColor}
 
+  /* Избранное (звёздочка) */
+  .fav-shelf-card{
+    background:linear-gradient(135deg, rgba(255,219,77,.10), rgba(20,23,31,.96) 55%);
+    border-color:rgba(255,219,77,.32);
+  }
+  .fav-shelf-card .shelf-head h2{color:#ffe98a}
+  .btn-fav-active{
+    background:rgba(255,219,77,.16) !important;
+    border-color:rgba(255,219,77,.55) !important;
+    color:#ffe98a !important;
+  }
+  .btn-fav-active svg{fill:#ffdb4d !important}
+  #bookFavoriteBtn svg{width:16px; height:16px; fill:currentColor; flex:0 0 auto}
+  .cover-badge-fav{
+    position:absolute; top:9px; left:9px; z-index:4;
+    width:28px; height:28px; border-radius:50%;
+    display:grid; place-items:center; font-size:15px; line-height:1;
+    background:rgba(255,219,77,.22); border:1px solid rgba(255,219,77,.65); color:#ffdb4d;
+    backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);
+  }
+  .admin-fav-star{color:#ffdb4d; font-weight:800}
+
   /* Catalog Toolbar */
   .catalog-toolbar{
     padding:14px 16px;
@@ -980,6 +1002,15 @@
       <div class="shelf-grid" id="continueShelfGrid"></div>
     </section>
 
+    <!-- Избранное: личный список книг пользователя (звёздочка на странице книги) -->
+    <section class="card shelf-card fav-shelf-card hidden" id="favoritesShelf" aria-label="Избранное">
+      <div class="shelf-head">
+        <h2>★ Избранное</h2>
+        <span class="section-count" id="favoritesShelfCount"></span>
+      </div>
+      <div class="book-grid" id="favoritesShelfGrid"></div>
+    </section>
+
     <!-- Панель поиска и фильтров каталога -->
     <section class="card catalog-toolbar" aria-label="Управление каталогом">
       <div class="toolbar-top">
@@ -1032,6 +1063,10 @@
             </button>
             <button class="btn btn-sm hidden" type="button" id="bookCancelPlayBtn" title="Отменить прослушивание и сбросить прогресс этой книги">✕ Отменить прослушивание</button>
             <button class="btn btn-sm hidden" type="button" id="bookMarkDoneBtn">✓ Отметить прослушанной</button>
+            <button class="btn btn-sm hidden" type="button" id="bookFavoriteBtn" title="Добавить в избранное" aria-pressed="false" aria-label="Добавить в избранное">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+              <span id="bookFavoriteText">В избранное</span>
+            </button>
             <button class="btn btn-sm" type="button" id="bookShareBtn">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18 16.1a3 3 0 0 0-2 .8l-7.1-4.2a3 3 0 0 0 0-1.4L16 7.1a3 3 0 1 0-1-2.1c0 .2 0 .4.1.6L8 9.8a3 3 0 1 0 0 4.4l7.1 4.2c0 .2-.1.4-.1.6a3 3 0 1 0 3-3z"/></svg>
               Поделиться
@@ -1296,6 +1331,12 @@
         <span class="admin-collapse-chevron" aria-hidden="true">▾</span>
       </button>
       <div id="adminBookStatsList" class="hidden"><p class="empty">Данных пока нет.</p></div>
+      <button class="admin-collapse-toggle" type="button" id="adminFavoriteStatsToggle" aria-expanded="false" aria-controls="adminFavoriteStatsList">
+        <span>★ Избранное</span>
+        <span class="admin-collapse-count" id="adminFavoriteStatsCount"></span>
+        <span class="admin-collapse-chevron" aria-hidden="true">▾</span>
+      </button>
+      <div id="adminFavoriteStatsList" class="hidden"><p class="empty">Данных пока нет.</p></div>
     </section>
 
     <!-- Пользователи -->
@@ -1412,6 +1453,7 @@
             <li>Из каждой папки автоматически подтягивается картинка обложки и текстовый файл с описанием.</li>
             <li>Клик по папке или подпапке открывает страницу книги; кнопка <b>«Слушать»</b> переносит в плеер.</li>
             <li>Прогресс прослушивания отмечается прямо на карточках в каталоге и на полке «Продолжить».</li>
+            <li>Кнопка со <b>звёздочкой ★</b> на странице книги добавляет книгу в личное <b>«Избранное»</b> (повторный клик убирает её оттуда); избранные книги собраны в одноимённом разделе на главной странице каталога.</li>
           </ul>
         </div>
         <div>
@@ -1558,6 +1600,9 @@
   const adminBookStatsList = $("#adminBookStatsList");
   const adminBookStatsToggle = $("#adminBookStatsToggle");
   const adminBookStatsCount = $("#adminBookStatsCount");
+  const adminFavoriteStatsList = $("#adminFavoriteStatsList");
+  const adminFavoriteStatsToggle = $("#adminFavoriteStatsToggle");
+  const adminFavoriteStatsCount = $("#adminFavoriteStatsCount");
   const adminUsersCount = $("#adminUsersCount");
   const adminUsersList = $("#adminUsersList");
   const adminFolderPills = $("#adminFolderPills");
@@ -1570,6 +1615,9 @@
   const continueShelf = $("#continueShelf");
   const continueShelfGrid = $("#continueShelfGrid");
   const continueShelfClearBtn = $("#continueShelfClearBtn");
+  const favoritesShelf = $("#favoritesShelf");
+  const favoritesShelfGrid = $("#favoritesShelfGrid");
+  const favoritesShelfCount = $("#favoritesShelfCount");
   const catalogSearch = $("#catalogSearch");
   const catalogSearchClear = $("#catalogSearchClear");
   const folderGridBtn = $("#folderGridBtn");
@@ -1592,6 +1640,8 @@
   const bookListenText = $("#bookListenText");
   const bookCancelPlayBtn = $("#bookCancelPlayBtn");
   const bookMarkDoneBtn = $("#bookMarkDoneBtn");
+  const bookFavoriteBtn = $("#bookFavoriteBtn");
+  const bookFavoriteText = $("#bookFavoriteText");
   const bookShareBtn = $("#bookShareBtn");
   const bookStatus = $("#bookStatus");
   const bookDescText = $("#bookDescText");
@@ -1747,6 +1797,8 @@
       tracks: LS_TRACKS,
       bookmarks: LS_BOOKMARKS,
       bookmarksMeta: "yd-player-bm-meta-v1",
+      favorites: "yd-player-favorites-v1",
+      favoritesMeta: "yd-player-fav-meta-v1",
       settings: LS_SETTINGS,
       folder: LS_FOLDER,
     };
@@ -1806,6 +1858,78 @@
     if (opts && opts.meta) saveJSON(storageKeyFor("bookmarksMeta"), opts.meta);
     if (!(opts && opts.skipSync)) markProgressDirty(opts && opts.immediate);
   }
+
+  // ---------- Избранное (звёздочка): личный список книг каждого пользователя ----------
+  // Формат: { [bookPath]: { bookPath, bookName, addedAt } } + favoritesMeta { [bookPath]: ts }
+  // (ts — последнее переключение: добавление или удаление; нужно для слияния между устройствами).
+  function normalizeFavoritesMap(raw){
+    const out = {};
+    if (!raw) return out;
+    const add = (bookPath, bookName, addedAt) => {
+      const norm = normalizeDiskPath(bookPath);
+      if (!norm || norm === "/") return;
+      out[norm] = { bookPath: norm, bookName: String(bookName || folderNameFromPath(norm)), addedAt: Number(addedAt || 0) || 0 };
+    };
+    if (Array.isArray(raw)){
+      raw.forEach(item => {
+        if (typeof item === "string") add(item, "", 0);
+        else if (item && typeof item === "object") add(item.bookPath || item.path, item.bookName || item.name || item.title || "", item.addedAt || item.added || 0);
+      });
+      return out;
+    }
+    if (typeof raw === "object"){
+      Object.keys(raw).forEach(key => {
+        const val = raw[key];
+        if (val === true) add(key, "", 0);
+        else if (typeof val === "number") add(key, "", val);
+        else if (val && typeof val === "object") add(val.bookPath || val.path || key, val.bookName || val.name || val.title || "", val.addedAt || val.added || 0);
+        else if (typeof val === "string" && val) add(key, val, 0);
+      });
+    }
+    return out;
+  }
+  function loadFavorites(){ return normalizeFavoritesMap(loadJSON(storageKeyFor("favorites"), {})); }
+  function loadFavoritesMeta(){ return loadJSON(storageKeyFor("favoritesMeta"), {}); }
+  function saveFavorites(f, opts){
+    saveJSON(storageKeyFor("favorites"), f);
+    if (opts && opts.meta) saveJSON(storageKeyFor("favoritesMeta"), opts.meta);
+    if (!(opts && opts.skipSync)) markProgressDirty(opts && opts.immediate);
+  }
+  function isFavoriteBook(bookPath){
+    if (!bookPath) return false;
+    return !!loadFavorites()[normalizeDiskPath(bookPath)];
+  }
+  function isFavorite(bookPath){ return isFavoriteBook(bookPath); }
+  function setFavorite(bookPath, fav, bookName, opts){
+    const norm = normalizeDiskPath(bookPath);
+    if (!norm || norm === "/") return false;
+    opts = opts || {};
+    const favs = loadFavorites();
+    const meta = loadFavoritesMeta();
+    const now = Date.now();
+    if (fav){
+      favs[norm] = { bookPath: norm, bookName: String(bookName || (favs[norm] && favs[norm].bookName) || folderNameFromPath(norm)), addedAt: now };
+    } else {
+      delete favs[norm];
+    }
+    meta[norm] = now;
+    saveFavorites(favs, { meta, immediate: true });
+    if (!opts.skipRender){
+      if (activeView === "catalog") renderCatalog();
+      else if (activeView === "book" && activeBookPath){
+        const rec = foldersByPath.get(activeBookPath);
+        if (rec) renderBookDetailContent(rec);
+      }
+      renderFavoritesShelf();
+    }
+    if (!opts.skipToast) toast(fav ? "Добавлено в избранное ★" : "Удалено из избранного");
+    return !!fav;
+  }
+  function toggleFavorite(bookPath, bookName){
+    const norm = normalizeDiskPath(bookPath);
+    return setFavorite(norm, !isFavoriteBook(norm), bookName);
+  }
+  function toggleBookFavorite(bookPath, bookName){ return toggleFavorite(bookPath, bookName); }
   function loadSettings(){
     return loadJSON(storageKeyFor("settings"), {volume:1, rate:1, autoResume:true, autoNext:true, viewMode:"grid", lastUrl:null, historyClearedAt:0, settingsUpdatedAt:0});
   }
@@ -1997,6 +2121,36 @@
     });
     saveBookmarks(mergedBm, { meta: mergedBmMeta, skipSync: true });
 
+    // Избранное: слияние по каждой книге (последнее переключение побеждает).
+    // Очистка истории избранное не трогает.
+    const localFav = loadFavorites();
+    const localFavMeta = loadFavoritesMeta();
+    const remoteFav = normalizeFavoritesMap(remoteProgress.favorites);
+    const remoteFavMeta = (remoteProgress.favoritesMeta && typeof remoteProgress.favoritesMeta === "object") ? remoteProgress.favoritesMeta : {};
+    const remoteFavGlobalAt = Number(remoteProgress.favoritesUpdatedAt || 0);
+    const mergedFav = Object.assign({}, localFav);
+    const mergedFavMeta = Object.assign({}, localFavMeta);
+    if (Array.isArray(remoteProgress.favorites) && remoteFavGlobalAt > 0){
+      // Весь список целиком (старый массивный формат) — побеждает, кроме книг,
+      // добавленных локально позже этой метки.
+      Object.keys(mergedFav).forEach(k => {
+        const lAt = Number(mergedFavMeta[k] ?? (mergedFav[k] && mergedFav[k].addedAt) ?? 0) || 0;
+        if (!(k in remoteFav) && lAt <= remoteFavGlobalAt) delete mergedFav[k];
+      });
+      Object.keys(remoteFav).forEach(k => { mergedFav[k] = remoteFav[k]; mergedFavMeta[k] = Number(remoteFavMeta[k] || remoteFav[k].addedAt || remoteFavGlobalAt) || remoteFavGlobalAt; });
+    } else {
+      new Set([...Object.keys(remoteFav), ...Object.keys(remoteFavMeta), ...Object.keys(mergedFav), ...Object.keys(mergedFavMeta)]).forEach(k => {
+        const rAt = Number(remoteFavMeta[k] ?? (remoteFav[k] && remoteFav[k].addedAt) ?? 0) || 0;
+        const lAt = Number(mergedFavMeta[k] ?? (mergedFav[k] && mergedFav[k].addedAt) ?? 0) || 0;
+        if (rAt >= lAt && (k in remoteFav || k in remoteFavMeta)){
+          if (remoteFav[k]) mergedFav[k] = remoteFav[k];
+          else delete mergedFav[k];
+          mergedFavMeta[k] = rAt;
+        }
+      });
+    }
+    saveFavorites(mergedFav, { meta: mergedFavMeta, skipSync: true });
+
     const localSettings = loadSettings();
     const rSetAt = Number(remoteProgress.settingsUpdatedAt || 0);
     const lSetAt = Number(localSettings.settingsUpdatedAt || 0);
@@ -2012,11 +2166,16 @@
 
   function buildProgressPayload(){
     const s = loadSettings();
+    const favMeta = loadFavoritesMeta();
+    const favUpdatedAt = Object.keys(favMeta || {}).reduce((m, k) => Math.max(m, Number(favMeta[k] || 0)), 0);
     return {
       historyClearedAt: Number(s.historyClearedAt || 0),
       tracks: loadTracks(),
       bookmarks: loadBookmarks(),
       bookmarksMeta: loadBookmarksMeta(),
+      favorites: loadFavorites(),
+      favoritesMeta: favMeta,
+      favoritesUpdatedAt: favUpdatedAt,
       settings: s,
       settingsUpdatedAt: s.settingsUpdatedAt || 0,
     };
@@ -3527,6 +3686,41 @@
     });
   }
 
+  // Раздел «★ Избранное» на начальной странице: личные избранные книги пользователя.
+  // Работает и для книг, чьи папки ещё не загружены (имя/путь берём из сохранённой записи).
+  function renderFavoritesShelf(){
+    if (!favoritesShelf || !favoritesShelfGrid) return;
+    const favs = loadFavorites();
+    const entries = Object.values(favs).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    if (!entries.length){
+      favoritesShelf.classList.add("hidden");
+      favoritesShelfGrid.innerHTML = "";
+      if (favoritesShelfCount) favoritesShelfCount.textContent = "";
+      return;
+    }
+    favoritesShelf.classList.remove("hidden");
+    if (favoritesShelfCount) favoritesShelfCount.textContent = entries.length + " " + plural(entries.length, "книга", "книги", "книг");
+    favoritesShelfGrid.innerHTML = "";
+    favoritesShelfGrid.className = "book-grid" + (catalogViewMode === "list" ? " list-mode" : "");
+    entries.forEach(fav => {
+      const norm = normalizeDiskPath(fav.bookPath);
+      let rec = foldersByPath.get(norm);
+      if (!rec){
+        rec = createEmptyFolderRecord(norm, fav.bookName || folderNameFromPath(norm));
+        foldersByPath.set(norm, rec);
+      }
+      if (fav.bookName && !rec.loaded && !rec.summaryLoaded) rec.name = fav.bookName;
+      if (!rec.audioCount) rec.audioCount = Math.max(1, rec.audioCount || 1);
+      if (rec.coverItem && !rec.coverUrl){
+        ensureFolderCoverUrl(rec, false).then(() => {
+          if (activeView === "catalog") renderCatalog();
+        });
+      }
+      favoritesShelfGrid.appendChild(buildBookCard(rec));
+    });
+  }
+  function renderFavoritesSection(){ return renderFavoritesShelf(); }
+
   function matchesCatalogFilterNameOnly(rec){
     if (!catalogSearchQuery) return true;
     const q = normalizeSearchText(catalogSearchQuery).trim();
@@ -3590,6 +3784,15 @@
     const scrim = document.createElement("div");
     scrim.className = "cover-scrim";
     coverWrap.appendChild(scrim);
+
+    // Звёздочка избранного на обложке
+    if (rec.path && rec.path !== "/" && isFavoriteBook(rec.path)){
+      const favBadge = document.createElement("div");
+      favBadge.className = "cover-badge-fav";
+      favBadge.textContent = "★";
+      favBadge.title = "В избранном";
+      coverWrap.appendChild(favBadge);
+    }
 
     // Бейдж количества треков / подпапок (для незагруженных папок — из серверной сводки)
     const countsKnown = rec.loaded || rec.summaryLoaded;
@@ -3706,6 +3909,7 @@
 
   function renderCatalog(){
     renderContinueShelf();
+    renderFavoritesShelf();
     const rootRec = foldersByPath.get("/");
     if (!rootRec || !rootRec.loaded){
       catalogContent.innerHTML = "";
@@ -4174,6 +4378,12 @@
       pm.textContent = "✓ Прослушано";
       bookMetaPills.appendChild(pm);
     }
+    if (rec.path && rec.path !== "/" && isFavoriteBook(rec.path)){
+      const pf = document.createElement("span");
+      pf.className = "meta-pill";
+      pf.textContent = "★ В избранном";
+      bookMetaPills.appendChild(pf);
+    }
 
     // Кнопки «Слушать» и «Отметить прослушанной» — только в книгах, то есть в папках, где есть собственные аудиофайлы.
     // В папке-разделе (нет аудиофайлов, лишь подпапки) этих кнопок в блоке обложки нет ни на одном этапе:
@@ -4194,6 +4404,17 @@
       const isDone = prog.status === "done";
       bookMarkDoneBtn.classList.toggle("btn-done-active", isDone);
       bookMarkDoneBtn.textContent = isDone ? "↺ Снять отметку «Прослушано»" : "✓ Отметить прослушанной";
+      // Звёздочка «Избранное» — тоже только для книг (папок с собственными аудиофайлами),
+      // как «Слушать» и «Отметить прослушанной»: разделы в избранное не добавляются.
+      if (bookFavoriteBtn){
+        const isFav = isFavoriteBook(rec.path);
+        bookFavoriteBtn.classList.remove("hidden");
+        bookFavoriteBtn.classList.toggle("btn-fav-active", isFav);
+        bookFavoriteBtn.setAttribute("aria-pressed", isFav ? "true" : "false");
+        bookFavoriteBtn.title = isFav ? "Убрать из избранного" : "Добавить в избранное";
+        bookFavoriteBtn.setAttribute("aria-label", isFav ? "Убрать из избранного" : "Добавить в избранное");
+        if (bookFavoriteText) bookFavoriteText.textContent = isFav ? "★ В избранном" : "В избранное";
+      }
     } else {
       // Не книга (нет собственных аудиофайлов) или содержимое ещё не загружено — кнопок нет.
       bookListenBtn.classList.add("hidden");
@@ -4202,6 +4423,12 @@
       bookCancelPlayBtn.classList.add("hidden");
       bookMarkDoneBtn.classList.add("hidden");
       bookMarkDoneBtn.classList.remove("btn-done-active");
+      if (bookFavoriteBtn){
+        bookFavoriteBtn.classList.add("hidden");
+        bookFavoriteBtn.classList.remove("btn-fav-active");
+        bookFavoriteBtn.setAttribute("aria-pressed", "false");
+        if (bookFavoriteText) bookFavoriteText.textContent = "В избранное";
+      }
     }
 
     // Описание
@@ -5863,6 +6090,12 @@ function resumePendingAdvance(){
       bookPath: currentBookPath,
     });
   });
+  if (bookFavoriteBtn) bookFavoriteBtn.addEventListener("click", () => {
+    if (!activeBookPath) return;
+    const rec = foldersByPath.get(activeBookPath);
+    if (!rec || !hasOwnAudioFiles(rec)) return; // раздел нельзя добавить в избранное
+    toggleFavorite(rec.path, rec.name);
+  });
   bookShareBtn.addEventListener("click", () => shareBook(activeBookPath));
 
   playerBackToBookBtn.addEventListener("click", () => {
@@ -6391,6 +6624,7 @@ function resumePendingAdvance(){
           "В процессе: " + (u.inProgressBooks || 0),
           "Глав прослушано: " + (u.completedFiles || 0),
           "Время: " + (u.listenedMinutes || 0) + " мин",
+          "★ В избранном: " + (u.favoritesCount || (Array.isArray(u.favorites) ? u.favorites.length : 0)),
         ];
         if (u.lastSeenAt) parts.push("Последний визит: " + formatDate(u.lastSeenAt));
         meta.textContent = parts.join(" · ");
@@ -6432,6 +6666,40 @@ function resumePendingAdvance(){
         adminBookStatsList.appendChild(row);
       });
     }
+
+    // ★ Избранное (раскрывающийся список, по аналогии с «Прослушанные книги»):
+    // название книги + звёздочка + число пользователей, у которых книга в избранном.
+    const fStats = (statsRes && (statsRes.favoriteStats || statsRes.favoritesStats || statsRes.favoriteBooks || statsRes.favorites)) || [];
+    if (adminFavoriteStatsCount) adminFavoriteStatsCount.textContent = fStats.length ? (fStats.length + " " + plural(fStats.length, "книга", "книги", "книг")) : "";
+    if (adminFavoriteStatsList){
+      adminFavoriteStatsList.innerHTML = "";
+      if (!fStats.length){
+        adminFavoriteStatsList.innerHTML = '<p class="empty">Пока никто не добавил книги в избранное.</p>';
+      } else {
+        fStats.slice(0, 100).forEach(b => {
+          const row = document.createElement("div");
+          row.className = "admin-book-stat admin-fav-stat";
+          const left = document.createElement("div");
+          left.className = "info";
+          const t = document.createElement("div");
+          t.className = "title";
+          t.textContent = b.bookName || b.bookPath || "Книга";
+          const m = document.createElement("div");
+          m.className = "meta";
+          const usersCount = (b.favoriteUsers != null ? b.favoriteUsers : (b.usersCount != null ? b.usersCount : (b.count != null ? b.count : 0)));
+          m.textContent = "★ " + usersCount + " " + plural(usersCount, "пользователь", "пользователя", "пользователей") + (b.lastAddedAt ? (" · " + formatDate(b.lastAddedAt)) : "");
+          left.appendChild(t);
+          left.appendChild(m);
+          const star = document.createElement("div");
+          star.className = "admin-fav-star";
+          star.textContent = "★ " + usersCount;
+          star.title = "В избранном у " + usersCount + " " + plural(usersCount, "пользователя", "пользователей", "пользователей");
+          row.appendChild(left);
+          row.appendChild(star);
+          adminFavoriteStatsList.appendChild(row);
+        });
+      }
+    }
   }
 
   async function loadAdminDashboard(){
@@ -6461,6 +6729,12 @@ function resumePendingAdvance(){
     const expanded = adminBookStatsToggle.getAttribute("aria-expanded") === "true";
     adminBookStatsToggle.setAttribute("aria-expanded", expanded ? "false" : "true");
     adminBookStatsList.classList.toggle("hidden", expanded);
+  });
+  // «★ Избранное» — раскрывающийся список (по умолчанию свёрнут), как «Прослушанные книги».
+  if (adminFavoriteStatsToggle && adminFavoriteStatsList) adminFavoriteStatsToggle.addEventListener("click", () => {
+    const expanded = adminFavoriteStatsToggle.getAttribute("aria-expanded") === "true";
+    adminFavoriteStatsToggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+    adminFavoriteStatsList.classList.toggle("hidden", expanded);
   });
   adminCopyRefreshTokenBtn.addEventListener("click", async () => {
     if (!pendingSetupRefreshToken) return;
