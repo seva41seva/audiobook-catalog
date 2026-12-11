@@ -478,9 +478,57 @@ function createEmptyProgress(userId) {
     tracks: {},
     bookmarks: {},
     bookmarksMeta: {},
+    // Избранное: { [bookPath]: { bookPath, bookName, addedAt } } + метки последнего
+    // переключения каждой книги (добавление/удаление) для слияния между устройствами.
+    favorites: {},
+    favoritesMeta: {},
+    favoritesUpdatedAt: 0,
     settings: {},
     settingsUpdatedAt: 0,
   };
+}
+
+function favoriteBookNameFromPath(bookPath) {
+  const norm = normalizeDiskPath(bookPath);
+  if (!norm || norm === "/") return "Каталог";
+  return norm.split("/").filter(Boolean).pop() || norm;
+}
+
+// Нормализует избранное в каноническую карту { [bookPath]: { bookPath, bookName, addedAt } }.
+// Принимает и карту (наш формат), и массив путей/объектов (совместимость со старыми клиентами).
+function normalizeFavoritesMap(raw) {
+  const out = {};
+  if (!raw) return out;
+  const add = (bookPath, bookName, addedAt) => {
+    const norm = normalizeDiskPath(bookPath);
+    if (!norm || norm === "/") return;
+    out[norm] = {
+      bookPath: norm,
+      bookName: String(bookName || favoriteBookNameFromPath(norm)),
+      addedAt: Number(addedAt || 0) || 0,
+    };
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") add(item, "", 0);
+      else if (item && typeof item === "object") {
+        add(item.bookPath || item.path || item.bookPath, item.bookName || item.name || item.title || "", item.addedAt || item.added || 0);
+      }
+    }
+    return out;
+  }
+  if (typeof raw === "object") {
+    for (const [key, val] of Object.entries(raw)) {
+      if (val === true) add(key, "", 0);
+      else if (typeof val === "number") add(key, "", val);
+      else if (val && typeof val === "object") {
+        add(val.bookPath || val.path || key, val.bookName || val.name || val.title || "", val.addedAt || val.added || 0);
+      } else if (typeof val === "string" && val) {
+        add(key, val, 0);
+      }
+    }
+  }
+  return out;
 }
 
 function normalizeTrackRecord(tr, fallbackUrl) {
@@ -601,6 +649,62 @@ function mergeProgressDocuments(existingRaw, incomingRaw, userId) {
     }
   }
 
+  // Избранное: слияние по каждой книге отдельно (как метки), чтобы добавление
+  // на одном устройстве и удаление на другом не затирали друг друга целиком.
+  // Очистка истории (historyClearedAt) избранное НЕ трогает — это не история.
+  const existingFavs = normalizeFavoritesMap(existing.favorites);
+  const incomingFavs = normalizeFavoritesMap(incoming.favorites);
+  const existingFavMeta = existing.favoritesMeta && typeof existing.favoritesMeta === "object" ? existing.favoritesMeta : {};
+  const incomingFavMeta = incoming.favoritesMeta && typeof incoming.favoritesMeta === "object" ? incoming.favoritesMeta : {};
+  const exFavGlobalAt = Number(existing.favoritesUpdatedAt || 0);
+  const inFavGlobalAt = Number(incoming.favoritesUpdatedAt || 0);
+  let favorites;
+  let favoritesMeta;
+  // Весь список целиком (массив + favoritesUpdatedAt) — только для старого формата:
+  // наш клиент всегда шлёт карту с favoritesMeta, и для неё работает покнижное слияние ниже.
+  if (Array.isArray(incoming.favorites) && inFavGlobalAt > 0 && inFavGlobalAt >= exFavGlobalAt) {
+    favorites = { ...incomingFavs };
+    favoritesMeta = { ...existingFavMeta };
+    for (const key of new Set([...Object.keys(existingFavs), ...Object.keys(existingFavMeta), ...Object.keys(incomingFavs), ...Object.keys(incomingFavMeta)])) {
+      const exAt = Number(existingFavMeta[key] ?? (existingFavs[key] && existingFavs[key].addedAt) ?? 0) || 0;
+      if (key in incomingFavs) {
+        favoritesMeta[key] = Number(incomingFavMeta[key] || incomingFavs[key].addedAt || inFavGlobalAt) || inFavGlobalAt;
+      } else if (key in incomingFavMeta) {
+        delete favorites[key];
+        favoritesMeta[key] = Number(incomingFavMeta[key] || inFavGlobalAt) || inFavGlobalAt;
+      } else if (exAt <= inFavGlobalAt) {
+        // Книги, которых нет во входящем списке, — удалены на приславшем устройстве
+        // (если только их не добавили позже на другом устройстве).
+        delete favorites[key];
+        favoritesMeta[key] = inFavGlobalAt;
+      }
+    }
+  } else {
+    favorites = { ...existingFavs };
+    favoritesMeta = { ...existingFavMeta };
+    const favKeys = new Set([
+      ...Object.keys(existingFavs),
+      ...Object.keys(existingFavMeta),
+      ...Object.keys(incomingFavs),
+      ...Object.keys(incomingFavMeta),
+    ]);
+    for (const key of favKeys) {
+      if (!key) continue;
+      const inAt = Number(incomingFavMeta[key] ?? (incomingFavs[key] && incomingFavs[key].addedAt) ?? 0) || 0;
+      const exAt = Number(existingFavMeta[key] ?? (existingFavs[key] && existingFavs[key].addedAt) ?? 0) || 0;
+      if (inAt >= exAt && (key in incomingFavs || key in incomingFavMeta)) {
+        if (key in incomingFavs) favorites[key] = incomingFavs[key];
+        else delete favorites[key];
+        favoritesMeta[key] = inAt || now;
+      }
+    }
+  }
+  const favoritesUpdatedAt = Math.max(
+    exFavGlobalAt,
+    inFavGlobalAt,
+    ...Object.values(favoritesMeta).map((v) => Number(v || 0))
+  );
+
   const exSetAt = Number(existing.settingsUpdatedAt || 0);
   const inSetAt = Number(incoming.settingsUpdatedAt || 0);
   const settings = inSetAt >= exSetAt && incoming.settings && typeof incoming.settings === "object"
@@ -616,6 +720,9 @@ function mergeProgressDocuments(existingRaw, incomingRaw, userId) {
     tracks,
     bookmarks,
     bookmarksMeta,
+    favorites,
+    favoritesMeta,
+    favoritesUpdatedAt,
     settings,
     settingsUpdatedAt: Math.max(exSetAt, inSetAt),
   };
@@ -1047,6 +1154,7 @@ async function buildAdminUsersAndStats(overrideToken = null) {
   }
 
   const bookStatsMap = new Map();
+  const favoriteStatsMap = new Map();
   const usersOut = [];
   const sevenDaysAgo = Date.now() - 7 * 24 * 3600 * 1000;
   let activeLast7d = 0;
@@ -1132,6 +1240,28 @@ async function buildAdminUsersAndStats(overrideToken = null) {
       if (b.lastUpdatedAt > globalBook.lastActivityAt) globalBook.lastActivityAt = b.lastUpdatedAt;
     }
 
+    // Избранное этого пользователя -> глобальная статистика «★ Избранное» для админки
+    const userFavorites = normalizeFavoritesMap(prog && prog.favorites);
+    const userFavoritesList = [];
+    for (const [bPath, fav] of Object.entries(userFavorites)) {
+      const catMeta = bookAudioTotals.get(bPath);
+      const bookName = fav.bookName || (catMeta && catMeta.name) || favoriteBookNameFromPath(bPath);
+      userFavoritesList.push({ bookPath: bPath, bookName, addedAt: fav.addedAt || 0 });
+      if (!favoriteStatsMap.has(bPath)) {
+        favoriteStatsMap.set(bPath, {
+          bookPath: bPath,
+          bookName,
+          favoriteUsers: 0,
+          lastAddedAt: 0,
+        });
+      }
+      const globalFav = favoriteStatsMap.get(bPath);
+      globalFav.favoriteUsers++;
+      if (bookName && bookName !== bPath) globalFav.bookName = bookName;
+      if ((fav.addedAt || 0) > (globalFav.lastAddedAt || 0)) globalFav.lastAddedAt = fav.addedAt || 0;
+    }
+    userFavoritesList.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+
     usersOut.push({
       id: u.id,
       name: u.name,
@@ -1146,11 +1276,18 @@ async function buildAdminUsersAndStats(overrideToken = null) {
       inProgressBooks,
       listenedMinutes: Math.round(userListenedSec / 60),
       books: userBooksList.slice(0, 30),
+      favoritesCount: userFavoritesList.length,
+      favorites: userFavoritesList.slice(0, 30),
     });
   }
 
   const bookStats = Array.from(bookStatsMap.values()).sort(
     (a, b) => (b.completedUsers * 3 + b.inProgressUsers) - (a.completedUsers * 3 + a.inProgressUsers) || b.lastActivityAt - a.lastActivityAt
+  );
+
+  // «★ Избранное»: книги, которые пользователи добавили в избранное, с числом пользователей.
+  const favoriteStats = Array.from(favoriteStatsMap.values()).sort(
+    (a, b) => (b.favoriteUsers - a.favoriteUsers) || (b.lastAddedAt - a.lastAddedAt) || String(a.bookName).localeCompare(String(b.bookName), "ru")
   );
 
   const summary = {
@@ -1161,8 +1298,13 @@ async function buildAdminUsersAndStats(overrideToken = null) {
       activeLast7d,
       totalCompletedFiles,
       totalListenedHours: Math.round((totalListenedSeconds / 3600) * 10) / 10,
+      totalFavorites: favoriteStats.reduce((s, f) => s + (f.favoriteUsers || 0), 0),
+      favoriteBooks: favoriteStats.length,
     },
     bookStats: bookStats.slice(0, 50),
+    favoriteStats: favoriteStats.slice(0, 100),
+    favoritesStats: favoriteStats.slice(0, 100),
+    favoriteBooks: favoriteStats.slice(0, 100),
   };
 
   // Сохраняем сводку в app:/stats/summary.json
@@ -1181,6 +1323,10 @@ async function buildAdminUsersAndStats(overrideToken = null) {
     },
     users: usersOut,
     bookStats: summary.bookStats,
+    favoriteStats: summary.favoriteStats,
+    favoritesStats: summary.favoritesStats,
+    favoriteBooks: summary.favoriteBooks,
+    favorites: summary.favoriteStats,
     totals: summary.totals,
     cacheInfo: catalogMeta
       ? {
@@ -1833,6 +1979,9 @@ exports._internal = {
   mergeTrackState,
   mergeProgressDocuments,
   normalizeTrackRecord,
+  normalizeFavoritesMap,
+  createEmptyProgress,
+  buildAdminUsersAndStats,
   isAllowedAdminYandexUser,
   tokenCache,
   folderCachePath,
