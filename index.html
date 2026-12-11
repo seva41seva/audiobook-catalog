@@ -176,11 +176,6 @@
   .shelf-play svg{width:18px; height:18px; fill:currentColor}
 
   /* Избранное (звёздочка) */
-  .fav-shelf-card{
-    background:linear-gradient(135deg, rgba(255,219,77,.10), rgba(20,23,31,.96) 55%);
-    border-color:rgba(255,219,77,.32);
-  }
-  .fav-shelf-card .shelf-head h2{color:#ffe98a}
   .btn-fav-active{
     background:rgba(255,219,77,.16) !important;
     border-color:rgba(255,219,77,.55) !important;
@@ -1002,16 +997,6 @@
       <div class="shelf-grid" id="continueShelfGrid"></div>
     </section>
 
-    <!-- Избранное: личный список книг пользователя (звёздочка на странице книги) -->
-    <section class="card shelf-card fav-shelf-card hidden" id="favoritesShelf" aria-label="Избранное">
-      <div class="shelf-head">
-        <h2>★ Избранное</h2>
-        <span class="section-count" id="favoritesShelfCount"></span>
-      </div>
-      <div class="book-grid" id="favoritesShelfGrid"></div>
-      <p class="empty hidden" id="favoritesShelfWarning" role="status"></p>
-    </section>
-
     <!-- Панель поиска и фильтров каталога -->
     <section class="card catalog-toolbar" aria-label="Управление каталогом">
       <div class="toolbar-top">
@@ -1025,6 +1010,7 @@
         <button type="button" class="chip active" data-status-filter="all">Все</button>
         <button type="button" class="chip" data-status-filter="in_progress">В процессе</button>
         <button type="button" class="chip" data-status-filter="done">Прослушанные</button>
+        <button type="button" class="chip" data-status-filter="favorites" aria-label="Показать только избранные книги">Избранное</button>
       </div>
       <div class="status" id="catalogStatus" role="status" aria-live="polite"></div>
     </section>
@@ -1454,7 +1440,7 @@
             <li>Из каждой папки автоматически подтягивается картинка обложки и текстовый файл с описанием.</li>
             <li>Клик по папке или подпапке открывает страницу книги; кнопка <b>«Слушать»</b> переносит в плеер.</li>
             <li>Прогресс прослушивания отмечается прямо на карточках в каталоге и на полке «Продолжить».</li>
-            <li>Кнопка со <b>звёздочкой ★</b> на странице книги добавляет книгу в личное <b>«Избранное»</b> (повторный клик убирает её оттуда); избранные книги собраны в одноимённом разделе на главной странице каталога.</li>
+            <li>Кнопка со <b>звёздочкой ★</b> на странице книги добавляет книгу в личное <b>«Избранное»</b> (повторный клик убирает её оттуда). Показать только избранные книги можно кнопкой <b>«Избранное»</b> в строке фильтров рядом с поиском — так же, как «В процессе» или «Прослушанные».</li>
           </ul>
         </div>
         <div>
@@ -1616,10 +1602,6 @@
   const continueShelf = $("#continueShelf");
   const continueShelfGrid = $("#continueShelfGrid");
   const continueShelfClearBtn = $("#continueShelfClearBtn");
-  const favoritesShelf = $("#favoritesShelf");
-  const favoritesShelfGrid = $("#favoritesShelfGrid");
-  const favoritesShelfCount = $("#favoritesShelfCount");
-  const favoritesShelfWarning = $("#favoritesShelfWarning");
   const catalogSearch = $("#catalogSearch");
   const catalogSearchClear = $("#catalogSearchClear");
   const folderGridBtn = $("#folderGridBtn");
@@ -1926,7 +1908,6 @@
         const rec = foldersByPath.get(activeBookPath);
         if (rec) renderBookDetailContent(rec);
       }
-      renderFavoritesShelf();
     }
     if (!opts.skipToast) toast(fav ? "Добавлено в избранное ★" : "Удалено из избранного");
     return !!fav;
@@ -3696,35 +3677,15 @@
     });
   }
 
-  // Раздел «★ Избранное» на начальной странице: личные избранные книги пользователя.
+  // Кнопка-фильтр «Избранное»: показывает только книги из личного списка пользователя.
   // Работает и для книг, чьи папки ещё не загружены (имя/путь берём из сохранённой записи).
-  function renderFavoritesShelf(){
-    if (!favoritesShelf || !favoritesShelfGrid) return;
+  function collectFavoriteRecords(){
     const favs = loadFavorites();
     const entries = Object.values(favs).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
-
-    // Честное предупреждение: облачная функция ещё не обновлена и не умеет хранить избранное.
-    // Без него список молча живёт только на этом устройстве.
-    if (favoritesShelfWarning){
-      const warn = isCloudAuthenticated() && cloudFavoritesSupported === false;
-      favoritesShelfWarning.classList.toggle("hidden", !warn);
-      favoritesShelfWarning.textContent = warn
-        ? "Избранное пока хранится только на этом устройстве: облачная функция в Yandex Cloud не обновлена. Обновите cloud-function/index.js в функции — и список начнёт синхронизироваться между устройствами."
-        : "";
-    }
-
-    if (!entries.length){
-      favoritesShelf.classList.add("hidden");
-      favoritesShelfGrid.innerHTML = "";
-      if (favoritesShelfCount) favoritesShelfCount.textContent = "";
-      return;
-    }
-    favoritesShelf.classList.remove("hidden");
-    if (favoritesShelfCount) favoritesShelfCount.textContent = entries.length + " " + plural(entries.length, "книга", "книги", "книг");
-    favoritesShelfGrid.innerHTML = "";
-    favoritesShelfGrid.className = "book-grid" + (catalogViewMode === "list" ? " list-mode" : "");
+    const recs = [];
     entries.forEach(fav => {
       const norm = normalizeDiskPath(fav.bookPath);
+      if (!norm || norm === "/") return;
       let rec = foldersByPath.get(norm);
       if (!rec){
         rec = createEmptyFolderRecord(norm, fav.bookName || folderNameFromPath(norm));
@@ -3737,10 +3698,59 @@
           if (activeView === "catalog") renderCatalog();
         });
       }
-      favoritesShelfGrid.appendChild(buildBookCard(rec));
+      recs.push(rec);
     });
+    return recs;
   }
-  function renderFavoritesSection(){ return renderFavoritesShelf(); }
+
+  function renderFavoritesResults(gridClass){
+    const all = collectFavoriteRecords();
+    const recs = all.filter(rec => matchesCatalogFilterNameOnly(rec));
+
+    // Честное предупреждение: облачная функция ещё не обновлена и не умеет хранить избранное.
+    // Без него список молча живёт только на этом устройстве.
+    if (isCloudAuthenticated() && cloudFavoritesSupported === false){
+      const warn = document.createElement("p");
+      warn.className = "empty";
+      warn.style.cssText = "margin:0 0 12px; text-align:left";
+      warn.setAttribute("role", "status");
+      warn.textContent = "Избранное пока хранится только на этом устройстве: облачная функция в Yandex Cloud не обновлена. Обновите cloud-function/index.js в функции — и список начнёт синхронизироваться между устройствами.";
+      catalogContent.appendChild(warn);
+    }
+
+    if (!all.length){
+      const empty = document.createElement("section");
+      empty.className = "card";
+      empty.innerHTML = '<p class="empty" style="margin:0; text-align:center; padding:18px 8px">В избранном пока нет книг. Откройте книгу и нажмите кнопку со звёздочкой ★ — она появится здесь.</p>';
+      catalogContent.appendChild(empty);
+      return 0;
+    }
+    if (!recs.length){
+      const empty = document.createElement("section");
+      empty.className = "card";
+      empty.innerHTML = '<p class="empty" style="margin:0; text-align:center; padding:18px 8px">Среди избранных книг по запросу «' + escapeHtml(catalogSearchQuery) + '» ничего не найдено.</p>';
+      catalogContent.appendChild(empty);
+      return 0;
+    }
+
+    const sec = document.createElement("section");
+    sec.className = "catalog-section";
+    const head = document.createElement("div");
+    head.className = "section-head";
+    head.innerHTML = '<h3>★ Избранное</h3><span class="section-count">' + recs.length + " " + plural(recs.length, "книга", "книги", "книг") + '</span>';
+    sec.appendChild(head);
+    const grid = document.createElement("div");
+    grid.className = gridClass;
+    recs.forEach(rec => grid.appendChild(buildBookCard(rec)));
+    sec.appendChild(grid);
+    catalogContent.appendChild(sec);
+
+    // Избранные книги есть, но их папки не загружены — статусы и прогресс подтянутся фоном.
+    recs.forEach(rec => {
+      if (!rec.loaded && !rec.summaryLoaded) prefetchFolderRecord(rec.path);
+    });
+    return recs.length;
+  }
 
   function matchesCatalogFilterNameOnly(rec){
     if (!catalogSearchQuery) return true;
@@ -3930,8 +3940,15 @@
 
   function renderCatalog(){
     renderContinueShelf();
-    renderFavoritesShelf();
     const rootRec = foldersByPath.get("/");
+
+    // Фильтр «★ Избранное»: показываем только личный список и ничего больше.
+    if (catalogStatusFilter === "favorites"){
+      catalogContent.innerHTML = "";
+      renderFavoritesResults("book-grid" + (catalogViewMode === "list" ? " list-mode" : ""));
+      return;
+    }
+
     if (!rootRec || !rootRec.loaded){
       catalogContent.innerHTML = "";
       return;
@@ -6174,7 +6191,8 @@ function resumePendingAdvance(){
     catalogViewMode = mode; settings.viewMode = mode; saveSettings(settings);
     folderGridBtn.classList.toggle("active", mode === "grid");
     folderListBtn.classList.toggle("active", mode === "list");
-    renderBookSubfolders(foldersByPath.get(activeBookPath));
+    if (activeView === "catalog") renderCatalog();
+    else renderBookSubfolders(foldersByPath.get(activeBookPath));
   }
   $$("[data-status-filter]", catalogFilters).forEach(btn => {
     btn.addEventListener("click", () => {

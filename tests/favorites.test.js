@@ -13,6 +13,7 @@ const HTML = fs.readFileSync(path.resolve(__dirname, "../index.html"), "utf8");
 function findNodeWithText(node, substr) {
   if (!node) return null;
   if (String(node.textContent || "").includes(substr)) return node;
+  if (String(node.innerHTML || "").includes(substr)) return node;
   for (const ch of node.children || []) {
     const found = findNodeWithText(ch, substr);
     if (found) return found;
@@ -88,7 +89,7 @@ test("favorites: toggle add/remove, per-user isolation, payload & cloud merge", 
   assert.ok(lsMap.has("yd-player-u-v2::u_fav::favorites"));
 });
 
-test("favorites: star button on book page (visible for books, hidden for sections) + home section", async () => {
+test("favorites: star button on book page (visible for books, hidden for sections) + favorites filter", async () => {
   const { T } = buildDomHarness(HTML, { apiBaseUrlOverride: "" });
 
   const bookA = mkBook(T, "/Книга А", "Книга А");
@@ -120,23 +121,69 @@ test("favorites: star button on book page (visible for books, hidden for section
   assert.equal(T.isFavoriteBook("/Книга А"), false);
   assert.equal(T.dom.bookFavoriteText.textContent, "В избранное");
 
-  // Раздел «★ Избранное» на главной: скрыт без избранного, виден с избранным
+  // Фильтр «Избранное» в строке поиска: пусто -> подсказка, с избранным -> только избранные книги
+  T.setCatalogStatusFilterForTest("favorites");
   T.renderCatalog();
-  assert.equal(T.dom.favoritesShelf.classList.contains("hidden"), true, "favorites shelf hidden when empty");
+  assert.ok(findNodeWithText(T.dom.catalogContent, "В избранном пока нет книг"), "empty favorites shows a hint");
+
   T.toggleFavorite("/Книга А", "Книга А");
   T.toggleFavorite("/Книга Б", "Книга Б");
   T.renderCatalog();
-  assert.equal(T.dom.favoritesShelf.classList.contains("hidden"), false, "favorites shelf visible with favorites");
-  assert.equal(T.dom.favoritesShelfGrid.children.length, 2);
-  assert.ok(findNodeWithText(T.dom.favoritesShelfGrid, "Книга А"));
-  assert.ok(findNodeWithText(T.dom.favoritesShelfGrid, "Книга Б"));
-  assert.ok(String(T.dom.favoritesShelfCount.textContent).includes("2"));
+  assert.ok(findNodeWithText(T.dom.catalogContent, "Книга А"), "favorite book rendered");
+  assert.ok(findNodeWithText(T.dom.catalogContent, "Книга Б"), "favorite book rendered");
+  assert.equal(findNodeWithText(T.dom.catalogContent, "Раздел"), null, "sections are not shown in the favorites filter");
 
-  // Убираем всё — полка снова скрыта
+  // Убираем всё — снова подсказка
   T.setFavorite("/Книга А", false, null, { skipToast: true });
   T.setFavorite("/Книга Б", false, null, { skipToast: true });
   T.renderCatalog();
-  assert.equal(T.dom.favoritesShelf.classList.contains("hidden"), true);
+  assert.ok(findNodeWithText(T.dom.catalogContent, "В избранном пока нет книг"));
+});
+
+test("favorites: «Избранное» is a filter chip next to search, not a separate shelf", async () => {
+  // Кнопки фильтров идут по порядку: Все, В процессе, Прослушанные, Избранное.
+  const chips = Array.from(HTML.matchAll(/data-status-filter="([a-z_]+)"/g)).map((m) => m[1]);
+  assert.deepEqual(chips, ["all", "in_progress", "done", "favorites"], "filter chips order");
+  assert.ok(/data-status-filter="favorites"[^>]*>Избранное</.test(HTML), "favorites chip label");
+  assert.equal(HTML.includes("favoritesShelf"), false, "separate favorites shelf removed from markup");
+
+  const { T } = buildDomHarness(HTML, { apiBaseUrlOverride: "" });
+  const mk = (p) => {
+    const r = T.createEmptyFolderRecord(p, p.slice(1));
+    r.loaded = true;
+    r.descLoaded = true;
+    r.audios = [{ name: "01.mp3", path: p + "/01.mp3", size: 100 }];
+    return r;
+  };
+  const root = T.createEmptyFolderRecord("/", "Аудиотека");
+  root.loaded = true;
+  root.dirs = ["/Книга А", "/Книга Б", "/Книга В"].map((p) => ({ name: p.slice(1), path: p }));
+  T.foldersByPath.set("/", root);
+  ["/Книга А", "/Книга Б", "/Книга В"].forEach((p) => T.foldersByPath.set(p, mk(p)));
+
+  T.renderCatalog();
+  ["Книга А", "Книга Б", "Книга В"].forEach((n) => assert.ok(findNodeWithText(T.dom.catalogContent, n), n + " shown with «Все»"));
+
+  T.toggleFavorite("/Книга А", "Книга А");
+  T.toggleFavorite("/Книга В", "Книга В");
+
+  T.setCatalogStatusFilterForTest("favorites");
+  T.renderCatalog();
+  assert.ok(findNodeWithText(T.dom.catalogContent, "Книга А"), "favorite 1 shown");
+  assert.ok(findNodeWithText(T.dom.catalogContent, "Книга В"), "favorite 2 shown");
+  assert.equal(findNodeWithText(T.dom.catalogContent, "Книга Б"), null, "non-favorite book hidden by the filter");
+
+  // Поиск работает внутри избранного
+  T.setCatalogSearchQueryForTest("Книга В");
+  T.renderCatalog();
+  assert.ok(findNodeWithText(T.dom.catalogContent, "Книга В"));
+  assert.equal(findNodeWithText(T.dom.catalogContent, "Книга А"), null, "search narrows the favorites list");
+
+  // Возврат ко «Все» — каталог снова целиком
+  T.setCatalogSearchQueryForTest("");
+  T.setCatalogStatusFilterForTest("all");
+  T.renderCatalog();
+  ["Книга А", "Книга Б", "Книга В"].forEach((n) => assert.ok(findNodeWithText(T.dom.catalogContent, n), n + " back with «Все»"));
 });
 
 test("favorites: admin «★ Избранное» collapsible list shows book + star + user count", () => {
@@ -240,9 +287,10 @@ test("favorites: old cloud function (not deployed) is detected and reported in U
   assert.equal(T.isFavoriteBook("/Книга А"), true, "favorites are not lost when the server is old");
   assert.equal(T.getState().cloudFavoritesSupported, false, "old function detected");
 
+  T.setCatalogStatusFilterForTest("favorites");
   T.renderCatalog();
-  assert.equal(T.dom.favoritesShelfWarning.classList.contains("hidden"), false, "shelf warns that sync is unavailable");
-  assert.ok(String(T.dom.favoritesShelfWarning.textContent).includes("только на этом устройстве"));
+  const warnNode = findNodeWithText(T.dom.catalogContent, "только на этом устройстве");
+  assert.ok(warnNode, "favorites filter warns that sync is unavailable");
 
   T.renderAdminDashboard(null, { config: {}, totals: {}, users: [], bookStats: [] });
   assert.ok(String(T.dom.adminFavoriteStatsList.innerHTML).includes("не обновлена"), "admin explains the function is not updated");
@@ -253,8 +301,8 @@ test("favorites: old cloud function (not deployed) is detected and reported in U
     ["favorites"]
   );
   assert.equal(T.getState().cloudFavoritesSupported, true);
-  T.renderCatalog({ reload: true });
-  assert.equal(T.dom.favoritesShelfWarning.classList.contains("hidden"), true, "warning disappears after the function is updated");
+  T.renderCatalog();
+  assert.equal(findNodeWithText(T.dom.catalogContent, "только на этом устройстве"), null, "warning disappears after the function is updated");
 
   T.renderAdminDashboard(null, { config: {}, totals: {}, users: [], bookStats: [], features: ["favorites"], favoriteStats: [] });
   assert.equal(String(T.dom.adminFavoriteStatsList.innerHTML).includes("не обновлена"), false);
