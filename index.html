@@ -1177,12 +1177,11 @@
             <option value="0.5">0.5×</option>
             <option value="0.75">0.75×</option>
             <option value="1" selected>1×</option>
+            <option value="1.1">1.1×</option>
+            <option value="1.15">1.15×</option>
             <option value="1.25">1.25×</option>
+            <option value="1.35">1.35×</option>
             <option value="1.5">1.5×</option>
-            <option value="1.75">1.75×</option>
-            <option value="2">2×</option>
-            <option value="2.5">2.5×</option>
-            <option value="3">3×</option>
           </select>
         </span>
         <span class="pill" title="Громкость">
@@ -1659,6 +1658,15 @@
   const playIcon = $("#playIcon");
   const pauseIcon = $("#pauseIcon");
   const speedSelect = $("#speedSelect");
+  // Доступные скорости воспроизведения (должны совпадать с <option> в #speedSelect).
+  const PLAYBACK_RATES = [0.5, 0.75, 1, 1.1, 1.15, 1.25, 1.35, 1.5];
+  // Сохранённая скорость могла остаться от прежнего списка (1.75/2/2.5/3):
+  // такая скорость больше недоступна, поэтому откатываемся к обычной 1×,
+  // иначе <select> остался бы без выбранного значения, а плеер играл бы на старой скорости.
+  function normalizePlaybackRate(rate){
+    const r = typeof rate === "number" ? rate : parseFloat(rate);
+    return PLAYBACK_RATES.includes(r) ? r : 1;
+  }
   const volumeRange = $("#volumeRange");
   const muteBtn = $("#muteBtn");
   const preampRange = $("#preampRange");
@@ -1945,13 +1953,9 @@
   function applySettingsToUI(){
     settings = loadSettings();
     if (typeof settings.volume === "number") audio.volume = settings.volume;
-    if (typeof settings.rate === "number" && settings.rate > 0){
-      audio.playbackRate = settings.rate;
-      speedSelect.value = String(settings.rate);
-    } else {
-      audio.playbackRate = 1;
-      speedSelect.value = "1";
-    }
+    const rate = normalizePlaybackRate(settings.rate);
+    audio.playbackRate = rate;
+    speedSelect.value = String(rate);
     autoResumeChk.checked = settings.autoResume !== false;
     autoNextChk.checked = settings.autoNext !== false;
     volumeRange.value = String(audio.volume);
@@ -5629,7 +5633,7 @@ function resumePendingAdvance(){
   });
 
   speedSelect.addEventListener("change", () => {
-    const r = parseFloat(speedSelect.value);
+    const r = normalizePlaybackRate(parseFloat(speedSelect.value));
     audio.playbackRate = r;
     settings.rate = r; saveSettings(settings);
     if (currentUrl) upsertTrack(currentUrl, {rate: r});

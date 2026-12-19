@@ -186,6 +186,8 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
         adminBookStatsToggle: $("#adminBookStatsToggle"),
         adminBookStatsList: $("#adminBookStatsList"),
         adminBookStatsCount: $("#adminBookStatsCount"),
+        speedSelect: $("#speedSelect"),
+        audio: $("#audio"),
         adminFavoriteStatsToggle: $("#adminFavoriteStatsToggle"),
         adminFavoriteStatsList: $("#adminFavoriteStatsList"),
         adminFavoriteStatsCount: $("#adminFavoriteStatsCount"),
