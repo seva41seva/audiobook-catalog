@@ -155,9 +155,17 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
       setCatalogStatusFilterForTest(f){ catalogStatusFilter = f; },
       setCatalogSearchQueryForTest(q){ catalogSearchQuery = q; },
       setUserForTest(u, tok){ currentUser = u; currentSessionToken = tok || null; },
+      setBootstrapForTest(meta){ bootstrapMeta = Object.assign({}, bootstrapMeta, meta); },
+      getBootstrap(){ return bootstrapMeta; },
+      normalizeOAuthRedirectUri,
+      getOAuthRedirectUri,
+      oauthRedirectHint,
+      showPendingOAuthHint,
       setCurrentTrackForTest(url, bookPath){ currentUrl = url; currentHref = "https://dl.test/a.mp3"; currentBookPath = bookPath; },
       getState(){ return { activeView, currentUser, currentSessionToken, ROOT_URL, currentUrl, currentBookPath, activeBookPath, cloudFavoritesSupported }; },
       dom: {
+        yandexAdminLoginBtn: $("#yandexAdminLoginBtn"),
+        authStatus: $("#authStatus"),
         headerAdminBtn: $("#headerAdminBtn"),
         headerUserBtn: $("#headerUserBtn"),
         authView: $("#authView"),
@@ -249,13 +257,15 @@ function buildDomHarness(html, { hash = "#catalog", search = "", apiBaseUrlOverr
     pause() { this.paused = true; },
   });
 
+  // Переход в Яндекс.OAuth: реальной навигации в тестах нет, ссылку запоминаем
+  // в loc.__lastAuthorize (её видно из теста через возвращённый loc).
   const loc = {
     origin: "https://seva41seva.github.io",
     pathname: "/audiobook-catalog/",
     hash,
     search,
     protocol: "https:",
-    assign() {},
+    assign(u) { loc.__lastAuthorize = String(u); },
   };
 
   const context = {
