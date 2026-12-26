@@ -4,7 +4,7 @@
   "description": "Каталог аудиокниг с Яндекс Диска: обложки, описания, удобный плеер с перемоткой и продолжением с места остановки.",
   "lang": "ru",
   "dir": "ltr",
-  "start_url": "./index.html",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
@@ -36,7 +36,7 @@
     {
       "name": "История прослушивания",
       "short_name": "История",
-      "url": "./index.html#history",
+      "url": "./#history",
       "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
