@@ -1723,7 +1723,7 @@
   // Auth & Sync state
   let currentSessionToken = null;
   let currentUser = null; // { id, name, login, role }
-  let bootstrapMeta = { authEnabled: !!API_BASE, yandexClientId: "", diskConfigured: false, catalogPublicUrl: ROOT_URL };
+  let bootstrapMeta = { authEnabled: !!API_BASE, yandexClientId: "", yandexRedirectUri: "", diskConfigured: false, catalogPublicUrl: ROOT_URL };
   let authMode = "login"; // "login" | "register"
   let activeInviteForReg = null;
   let pendingSetupRefreshToken = null; // показывается один раз в админке при первой настройке
@@ -1784,6 +1784,34 @@
   // ---------- storage (изоляция по пользователю + совместимость с локальным режимом) ----------
   function isCloudMode(){ return !!API_BASE; }
   function isCloudAuthenticated(){ return !!API_BASE && !!currentSessionToken && !!currentUser; }
+
+  // ---------- redirect_uri для Яндекс.OAuth ----------
+  // Яндекс требует, чтобы redirect_uri совпадал с Callback URI из настроек приложения
+  // посимвольно. Поэтому адрес нельзя брать «как есть» из адресной строки:
+  // одно и то же приложение открывается и как /audiobook-catalog/, и как
+  // /audiobook-catalog/index.html (например, из PWA-ярлыка — manifest.start_url).
+  // Порядок выбора:
+  //   1) YANDEX_REDIRECT_URI из настроек облачной функции (public/bootstrap) — как есть;
+  //   2) иначе текущий адрес страницы, приведённый к «каталоговому» виду (без index.html,
+  //      с завершающим слэшем) — так он совпадает с адресом из инструкции.
+  function normalizeOAuthRedirectUri(raw){
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    try{
+      const url = new URL(value, location.origin + location.pathname);
+      let path = url.pathname.replace(/\/index\.html?$/i, "/");
+      if (!path.endsWith("/")) path += "/";
+      return url.origin + path;
+    }catch(e){
+      return value.replace(/\/index\.html?$/i, "/");
+    }
+  }
+  // Канонический адрес возврата: он же уходит в authorize и в обмен code -> token.
+  function getOAuthRedirectUri(){
+    const explicit = String(bootstrapMeta.yandexRedirectUri || "").trim();
+    if (explicit) return explicit;
+    return normalizeOAuthRedirectUri(location.origin + location.pathname);
+  }
 
   function storageKeyFor(kind){
     if (currentUser && currentUser.id){
@@ -6289,6 +6317,30 @@ function resumePendingAdvance(){
     if (msg) setStatusBox(authStatus, "<span>⚠</span><span>" + escapeHtml(msg) + "</span>", "error");
   }
 
+  // Подсказка, если Яндекс отклонил redirect_uri при обмене кода на токен.
+  function oauthRedirectHint(err, redirectUri){
+    const text = String((err && err.message) || "");
+    if (!/redirect_uri|callback\s*uri/i.test(text)) return "";
+    return "<br><br>Яндекс сверяет redirect_uri с Callback URI посимвольно. Сейчас приложение отправляет:<br><code>" +
+      escapeHtml(redirectUri) + "</code><br>Этот адрес должен быть указан в настройках OAuth-приложения " +
+      "(oauth.yandex.ru → приложение → Веб-сервисы → Callback URI) либо задан в переменной окружения " +
+      "<code>YANDEX_REDIRECT_URI</code> облачной функции.";
+  }
+
+  // Если пользователь вернулся в приложение, а Яндекс код не прислал (например, вместо
+  // входа показал страницу «400 redirect_uri не совпадает»), показываем точный адрес,
+  // который ушёл в OAuth: его и нужно вписать в Callback URI приложения.
+  function showPendingOAuthHint(){
+    const pending = loadJSON(LS_OAUTH_STATE, null);
+    if (!pending || !pending.redirectUri) return;
+    const age = Date.now() - Number(pending.createdAt || 0);
+    if (!(age >= 0 && age < 15 * 60 * 1000)) return;
+    setStatusBox(authStatus,
+      "<span>⚠</span><span>Предыдущая попытка входа через Яндекс не завершилась — код авторизации не пришёл. " +
+      "Проверьте, что в настройках приложения на oauth.yandex.ru в поле Callback URI указан ровно этот адрес:<br><code>" +
+      escapeHtml(pending.redirectUri) + "</code></span>", "error");
+  }
+
   function openLoginAuth(){
     authMode = "login";
     activeInviteForReg = null;
@@ -6408,7 +6460,7 @@ function resumePendingAdvance(){
   yandexAdminLoginBtn.addEventListener("click", async () => {
     if (!isCloudMode()) return;
     setStatusBox(authStatus, "");
-    if (!bootstrapMeta.yandexClientId){
+    if (!bootstrapMeta.yandexClientId || !bootstrapMeta.yandexRedirectUri){
       try{
         const b = await apiRequest("public/bootstrap", { auth: false });
         bootstrapMeta = Object.assign({}, bootstrapMeta, b);
@@ -6419,8 +6471,10 @@ function resumePendingAdvance(){
       return;
     }
     const state = Array.from(crypto.getRandomValues(new Uint8Array(16))).map(b => b.toString(16).padStart(2, "0")).join("");
-    saveJSON(LS_OAUTH_STATE, { state, createdAt: Date.now() });
-    const redirectUri = location.origin + location.pathname;
+    const redirectUri = getOAuthRedirectUri();
+    // Сохраняем redirect_uri вместе со state: при возврате из Яндекса обмен кода на
+    // токен должен использовать ровно тот адрес, который ушёл в authorize.
+    saveJSON(LS_OAUTH_STATE, { state, redirectUri, createdAt: Date.now() });
     const oauthUrl = new URL("https://oauth.yandex.ru/authorize");
     oauthUrl.searchParams.set("response_type", "code");
     oauthUrl.searchParams.set("client_id", bootstrapMeta.yandexClientId);
@@ -7134,10 +7188,13 @@ function resumePendingAdvance(){
     const oauthCode = searchParams.get("code");
     const oauthState = searchParams.get("state");
     const oauthError = searchParams.get("error");
-    const redirectUri = location.origin + location.pathname;
+    // Адрес страницы, на которую Яндекс реально вернул пользователя. Его используем
+    // только для очистки query-параметров — сам redirect_uri для обмена кода на токен
+    // берём из сохранённой попытки входа (см. ниже).
+    const localUrl = location.origin + location.pathname;
 
     if (oauthError){
-      try{ history.replaceState(null, "", redirectUri + "#auth"); }catch(e){}
+      try{ history.replaceState(null, "", localUrl + "#auth"); }catch(e){}
       openLoginAuth();
       showView("auth");
       setStatusBox(authStatus, "<span>⚠</span><span>Авторизация Яндекса отменена: " + escapeHtml(searchParams.get("error_description") || oauthError) + "</span>", "error");
@@ -7147,13 +7204,16 @@ function resumePendingAdvance(){
     if (oauthCode){
       const savedOAuth = loadJSON(LS_OAUTH_STATE, null);
       try{ localStorage.removeItem(LS_OAUTH_STATE); }catch(e){}
-      try{ history.replaceState(null, "", redirectUri + "#auth"); }catch(e){}
+      try{ history.replaceState(null, "", localUrl + "#auth"); }catch(e){}
       showView("auth");
       if (!savedOAuth || !oauthState || savedOAuth.state !== oauthState){
         openLoginAuth();
         setStatusBox(authStatus, "<span>⚠</span><span>Истёк или не совпал параметр безопасности OAuth (state). Повторите вход администратора.</span>", "error");
         return;
       }
+      // Обмен кода на токен должен идти с тем же redirect_uri, что ушёл в authorize,
+      // иначе Яндекс отвечает ошибкой «redirect_uri не совпадает».
+      const redirectUri = String(savedOAuth.redirectUri || "").trim() || getOAuthRedirectUri();
       setStatusBox(authStatus, '<span class="spinner" aria-hidden="true"></span><span>Завершаем вход администратора через Яндекс…</span>');
       try{
         const res = await apiRequest("auth/admin-yandex", {
@@ -7168,7 +7228,7 @@ function resumePendingAdvance(){
         return;
       }catch(err){
         openLoginAuth();
-        setStatusBox(authStatus, "<span>⚠</span><span>" + escapeHtml(err.message || "Ошибка входа через Яндекс") + "</span>", "error");
+        setStatusBox(authStatus, "<span>⚠</span><span>" + escapeHtml(err.message || "Ошибка входа через Яндекс") + oauthRedirectHint(err, redirectUri) + "</span>", "error");
         return;
       }
     }
@@ -7240,6 +7300,7 @@ function resumePendingAdvance(){
     } else {
       openLoginAuth();
       showView("auth");
+      showPendingOAuthHint();
     }
   }
 

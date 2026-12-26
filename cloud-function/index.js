@@ -7,6 +7,10 @@
  * Переменные окружения (Environment Variables):
  *   YANDEX_CLIENT_ID       — ID приложения из oauth.yandex.ru
  *   YANDEX_CLIENT_SECRET   — Пароль (secret) приложения из oauth.yandex.ru
+ *   YANDEX_REDIRECT_URI    — (рекомендуется) Точный Callback URI из настроек приложения,
+ *                            например https://seva41seva.github.io/audiobook-catalog/.
+ *                            Фиксирует redirect_uri для входа администратора независимо
+ *                            от того, по какому адресу открыт сайт (/, /index.html, PWA).
  *   ADMIN_YANDEX_ID        — Ваш логин или числовой UID в Яндексе (можно несколько через запятую)
  *   SESSION_SECRET         — Случайная секретная строка (от 16 символов) для подписи JWT-сессий
  *   YANDEX_REFRESH_TOKEN   — Refresh-токен администратора (указывается 1 раз после первого входа админа)
@@ -100,6 +104,20 @@ function getEnv(name, fallback = "") {
 function getCatalogPublicUrl() {
   const raw = getEnv("CATALOG_PUBLIC_URL", DEFAULT_CATALOG_URL);
   return cleanYandexUrl(raw || DEFAULT_CATALOG_URL);
+}
+
+// Exact redirect_uri registered as Callback URI in the Yandex OAuth app.
+// Yandex compares it character by character, and the same site may be opened as
+// both "/audiobook-catalog/" and "/audiobook-catalog/index.html" (PWA shortcut),
+// so the address is pinned on the server instead of being taken from location.
+function getYandexRedirectUri() {
+  return getEnv("YANDEX_REDIRECT_URI");
+}
+
+// redirect_uri для обмена кода на токен: значение из настроек функции важнее
+// присланного клиентом — только оно гарантированно совпадает с Callback URI.
+function resolveOAuthRedirectUri(clientRedirectUri) {
+  return getYandexRedirectUri() || String(clientRedirectUri || "").trim();
 }
 
 function cleanYandexUrl(url) {
@@ -1401,6 +1419,7 @@ async function handleAction(action, method, query, body, headers) {
       ok: true,
       authEnabled: true,
       yandexClientId: getEnv("YANDEX_CLIENT_ID"),
+      yandexRedirectUri: getYandexRedirectUri(),
       adminConfigured: Boolean(getEnv("ADMIN_YANDEX_ID")),
       diskConfigured: hasRefresh || hasAccess,
       catalogPublicUrl: getCatalogPublicUrl(),
@@ -1410,7 +1429,9 @@ async function handleAction(action, method, query, body, headers) {
   // 2. Вход администратора через Яндекс OAuth (code -> token -> проверка UID)
   if (action === "auth/admin-yandex" && method === "POST") {
     const code = body && body.code;
-    const redirectUri = body && body.redirectUri;
+    // Приоритет у значения из настроек функции: оно гарантированно совпадает с
+    // Callback URI приложения в oauth.yandex.ru. Клиентское значение — запасной вариант.
+    const redirectUri = resolveOAuthRedirectUri(body && body.redirectUri);
     if (!code) throw httpError(400, "Отсутствует код авторизации Яндекса.");
 
     const oauthData = await exchangeAuthCode(code, redirectUri);
@@ -1988,6 +2009,9 @@ exports._internal = {
   createEmptyProgress,
   buildAdminUsersAndStats,
   isAllowedAdminYandexUser,
+  getYandexRedirectUri,
+  resolveOAuthRedirectUri,
+  exchangeAuthCode,
   tokenCache,
   folderCachePath,
   folderSummary,
